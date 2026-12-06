@@ -30,6 +30,9 @@
  *     obvious neighbour to copy.
  */
 
+.engine-space { color: var(--tg-text-secondary, #aab6c4); font-size: 12px; white-space: nowrap; padding: 0 4px; }
+@media (max-width: 639px) { .engine-space { font-size: 10px; padding: 0 2px; } }
+
 :root {
     --tgdl-font-family:
         "IBM Plex Sans", "IBM Plex Sans Thai", "Roboto", -apple-system, BlinkMacSystemFont,

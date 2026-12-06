@@ -198,12 +198,37 @@ async function paintUpdateBadge() {
 
 let _updatePollHandle = null;
 let _booted = false;
+let spaceSequence = 0;
+async function refreshSpace() {
+    const el = $('engine-space');
+    if (!el) return;
+    const sequence = ++spaceSequence;
+    try {
+        const response = await fetch('/api/space', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error('space unavailable');
+        const value = await response.json();
+        if (sequence !== spaceSequence) return;
+        if (!Number.isFinite(value?.remaining) || value.remaining < 0) throw new Error('invalid space');
+        el.textContent = `${i18nT('header.space_remaining', 'Remaining')} ${formatBytes(value.remaining)}`;
+        el.title = value.source === 'limit' ? i18nT('header.space_limit', 'Remaining under configured limit') : i18nT('header.space_filesystem', 'Available on download volume');
+    } catch {
+        if (sequence === spaceSequence) {
+            el.textContent = `${i18nT('header.space_remaining', 'Remaining')} --`;
+            el.title = i18nT('header.space_unavailable', 'Space unavailable');
+        }
+    }
+}
 
 export function initStatusBar() {
     // Idempotent — a stray double call (hot-reload, recovery flow) would
     // otherwise re-bind every WS handler below and fire each event 2×.
     if (_booted) return;
     _booted = true;
+    refreshSpace();
+    setInterval(() => { if (!document.hidden) refreshSpace(); }, 15000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshSpace(); });
+    ws.on('config_updated', refreshSpace);
+    ws.on('__ws_open', refreshSpace);
 
     // Build/version chip — fired once at boot, then on every config_updated
     // (which usually means the SPA was reloaded into a new container).

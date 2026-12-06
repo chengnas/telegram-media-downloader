@@ -24,7 +24,7 @@ function detect() {
 async function load(lang) {
     const read = async (name) => {
         try {
-            const res = await fetch(`/locales/${encodeURIComponent(name)}.json`);
+            const res = await fetch(`/locales/${encodeURIComponent(name)}.json?v=backup-zh2`);
             if (!res.ok) throw new Error('not found');
             return await res.json();
         } catch {

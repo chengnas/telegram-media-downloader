@@ -19,6 +19,8 @@ import (
 var htmlAsset = regexp.MustCompile(`\b(src|href)="(/(?:js|locales|css)/[^"?]+\.(?:js|json|css))"`)
 var jsImport = regexp.MustCompile(`(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}/[^'"?]+\.js)(['"])`)
 
+const assetRevision = "backup-zh2"
+
 type staticBody struct {
 	data             []byte
 	tag, contentType string
@@ -65,7 +67,7 @@ func newStaticHandler(files fs.FS) http.Handler {
 			case "index.html", "login.html", "setup-needed.html", "add-account.html":
 				body.rewritten = true
 				body.contentType = "text/html; charset=utf-8"
-				body.data = htmlAsset.ReplaceAll(data, []byte(`${1}="${2}?v=`+version.AppVersion+`"`))
+				body.data = htmlAsset.ReplaceAll(data, []byte(`${1}="${2}?v=`+version.AppVersion+"-"+assetRevision+`"`))
 			}
 			if strings.HasPrefix(name, "js/") && strings.HasSuffix(name, ".js") {
 				body.rewritten = true
@@ -75,7 +77,7 @@ func newStaticHandler(files fs.FS) http.Handler {
 					if !bytes.Equal(parts[2], parts[4]) {
 						return match
 					}
-					return []byte(string(parts[1]) + string(parts[2]) + string(parts[3]) + "?v=" + version.AppVersion + string(parts[4]))
+					return []byte(string(parts[1]) + string(parts[2]) + string(parts[3]) + "?v=" + version.AppVersion + "-" + assetRevision + string(parts[4]))
 				})
 			}
 			if name == "CHANGELOG.md" {

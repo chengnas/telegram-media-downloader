@@ -22,6 +22,7 @@ import (
 func registerGalleryRoutes(mux *http.ServeMux, a *App) {
 	guard := a.requireSession
 	mux.Handle("GET /api/stats", guard(http.HandlerFunc(a.handleAPIStats)))
+	mux.Handle("GET /api/space", a.requireAdmin(http.HandlerFunc(a.handleAPISpace)))
 	mux.Handle("GET /api/system/health", a.requireAdmin(http.HandlerFunc(a.handleAPISystemHealth)))
 	mux.Handle("GET /api/monitor/status", guard(http.HandlerFunc(a.handleAPIMonitorStatus)))
 	mux.Handle("GET /api/queue/snapshot", guard(http.HandlerFunc(a.handleAPIQueueSnapshot)))

@@ -15,7 +15,7 @@ import { ws } from './ws.js';
 import { api } from './api.js';
 import { showToast, escapeHtml, formatBytes, formatRelativeTime } from './utils.js';
 import { openSheet, confirmSheet } from './sheet.js';
-import { t as i18nT, tf as i18nTf } from './i18n.js';
+import { t as i18nT, tf as i18nTf, applyToDOM } from './i18n.js';
 import { init as initFullBackup } from './full-backup.js';
 import { init as initArchiveLocations } from './archive-locations.js';
 
@@ -211,6 +211,7 @@ function _renderAll() {
         empty?.classList.add('hidden');
         cards.innerHTML = _destinations.map(_renderCard).join('');
     }
+    applyToDOM(cards);
     _renderStats();
 }
 
@@ -511,7 +512,7 @@ async function _openWizard(existing) {
 
     const renderBody = () => {
         const provider = providers.find((p) => p.name === chosenProvider) || providers[0];
-        const schema = provider?.configSchema || [];
+        const schema = (provider?.configSchema || []).map((f) => ({ ...f, label: i18nT(`maintenance.backup.provider.${provider.name}.${f.name}.label`, f.label), help: f.help ? i18nT(`maintenance.backup.provider.${provider.name}.${f.name}.help`, f.help) : f.help, placeholder: f.placeholder ? i18nT(`maintenance.backup.provider.${provider.name}.${f.name}.placeholder`, f.placeholder) : f.placeholder, options: f.options?.map((o) => ({ ...o, label: i18nT(`maintenance.backup.provider.${provider.name}.${f.name}.option.${o.value}`, o.label) })) }));
         const config = isEdit && provider?.name === existing.provider ? existingConfig : {};
         const fieldsHtml = schema.map((f) => _renderField(f, config[f.name])).join('');
         const helpHtml = _renderProviderHelp(provider?.name);
@@ -528,7 +529,7 @@ async function _openWizard(existing) {
                         ${providers
                             .map(
                                 (p) =>
-                                    `<option value="${escapeHtml(p.name)}"${p.name === chosenProvider ? ' selected' : ''}>${escapeHtml(p.displayName)}</option>`,
+                                    `<option value="${escapeHtml(p.name)}"${p.name === chosenProvider ? ' selected' : ''}>${escapeHtml(i18nT(`maintenance.backup.provider.${p.name}.name`, p.displayName))}</option>`,
                             )
                             .join('')}
                     </select>
@@ -621,6 +622,7 @@ async function _openWizard(existing) {
 
 function _wireWizard(root, sheet, providers, existing) {
     const isEdit = !!existing;
+    applyToDOM(root);
     // Mode-radio drives the cron / retain visibility.
     function syncModeUi() {
         const mode = root.querySelector('input[name="bk-mode"]:checked')?.value || 'mirror';
