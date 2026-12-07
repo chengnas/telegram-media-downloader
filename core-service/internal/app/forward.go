@@ -121,7 +121,7 @@ const (
 )
 
 // queueForward persists the job before waking the single forward worker.
-func (a *App) queueForward(job forwardJob) {
+func (a *App) queueForward(job forwardJob) error {
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -130,7 +130,7 @@ func (a *App) queueForward(job forwardJob) {
 		cfg, err := a.config.Load(ctx)
 		if err != nil {
 			a.forwardFailed(job, "", err)
-			return
+			return err
 		}
 		job.settings, job.accountID, _ = forwardSettings(cfg, job.groupID)
 	}
@@ -140,7 +140,7 @@ func (a *App) queueForward(job forwardJob) {
 	facts, err := json.Marshal(job.facts)
 	if err != nil {
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	globalConfig, _ := a.config.Load(ctx)
 	resolved := job.destinations
@@ -153,25 +153,31 @@ func (a *App) queueForward(job forwardJob) {
 	forwardConfig, err := json.Marshal(forwardConfigSnapshot{Settings: job.settings, AccountID: job.accountID, Destinations: resolved})
 	if err != nil {
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	destinationsJSON, err := json.Marshal(resolved)
 	if err != nil {
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	queueLimit := a.forwarderConfig(ctx).queueSize
 	tx, err := a.db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	defer tx.Rollback()
+	// Reserve the write lock before reading to avoid a stale snapshot upgrade.
+	if _, err = tx.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status=status WHERE 0`); err != nil {
+		_ = tx.Rollback()
+		a.forwardFailed(job, "", err)
+		return err
+	}
 	queued, err := forwardPendingCount(ctx, tx)
 	if err != nil {
 		_ = tx.Rollback()
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	// A full queue defers the job instead of failing it, like a direct scan:
 	// it is kept and picked up once the backlog drains.
@@ -188,17 +194,18 @@ func (a *App) queueForward(job forwardJob) {
 	if err != nil {
 		_ = tx.Rollback()
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	if err = tx.Commit(); err != nil {
 		a.forwardFailed(job, "", err)
-		return
+		return err
 	}
 	a.notifyForwardQueue()
 	select {
 	case a.forwards <- struct{}{}:
 	default:
 	}
+	return nil
 }
 
 func (a *App) reserveForward(job *forwardJob) bool {
@@ -614,7 +621,10 @@ func (a *App) handleManualForwardEnqueue(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusConflict, "select a forward account for this source group before forwarding")
 			return
 		}
-		a.queueForward(forwardJob{groupID: row.groupID, groupName: row.groupName, messageID: row.messageID, fileName: row.name, recordID: row.id, path: row.path, historyID: row.historyID, settings: settings, accountID: accountID, stage: "manual_direct"})
+		if err := a.queueForward(forwardJob{groupID: row.groupID, groupName: row.groupName, messageID: row.messageID, fileName: row.name, recordID: row.id, path: row.path, historyID: row.historyID, settings: settings, accountID: accountID, stage: "manual_direct"}); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to enqueue forward job; retry the request")
+			return
+		}
 		queued++
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"success": true, "queued": queued, "skipped": len(rows) - queued})
@@ -749,7 +759,10 @@ func (a *App) handleForwardBackfill(w http.ResponseWriter, r *http.Request) {
 			skipped++
 			continue
 		}
-		a.queueForward(forwardJob{groupID: item.groupID, groupName: item.groupName, messageID: item.messageID, fileName: item.fileName, recordID: item.recordID, path: item.filePath, historyID: item.historyID, settings: settings, accountID: accountID, stage: "manual_direct"})
+		if err := a.queueForward(forwardJob{groupID: item.groupID, groupName: item.groupName, messageID: item.messageID, fileName: item.fileName, recordID: item.recordID, path: item.filePath, historyID: item.historyID, settings: settings, accountID: accountID, stage: "manual_direct"}); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to enqueue forward job; retry the request")
+			return
+		}
 		queued++
 	}
 	next := 0

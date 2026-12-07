@@ -262,6 +262,30 @@ func TestDirectScanBackfillRemainsDedupedAfterForwardCompletes(t *testing.T) {
 	}
 }
 
+func TestManualForwardReportsEnqueueFailure(t *testing.T) {
+	ctx := context.Background()
+	a, _ := forwardTestApp(t, map[string]any{"enabled": false, "destination": "@Archive"})
+	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO downloads(group_id,group_name,message_id,file_name,status) VALUES('-1000000000123','Source',20,'file.bin','completed'); CREATE TRIGGER reject_forward BEFORE INSERT ON tgdl_forward_queue BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	token, err := a.sessions.Create(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, body string }{
+		{"/api/forward-queue/backfill", `{"groupId":"-1000000000123","destination":"@Archive"}`},
+		{"/api/forward-queue", `{"ids":[1],"destination":"@Archive"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.AddCookie(&http.Cookie{Name: a.sessions.CookieName(), Value: token})
+		response := httptest.NewRecorder()
+		a.Handler().ServeHTTP(response, req)
+		if response.Code != http.StatusInternalServerError {
+			t.Fatalf("%s: status=%d body=%s", tc.path, response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestManualForwardBackfillPagesOldRecordsAndSkipsDuplicates(t *testing.T) {
 	ctx := context.Background()
 	a, fake := forwardTestApp(t, map[string]any{"enabled": false, "destination": "@Archive"})
