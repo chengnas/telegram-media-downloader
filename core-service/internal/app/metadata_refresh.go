@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -201,15 +200,9 @@ func (a *App) refreshTelegramGroups(ctx context.Context, photos bool, epoch uint
 		}
 		blocked := blockingChatState(state) || target.suspended
 		if target.owner != "" && target.owner != "local" {
-			var raw string
-			if err = a.db.Reader.QueryRowContext(ctx, `SELECT value FROM kv WHERE key='peer_id'`).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			self, err := a.selfPeerID(ctx)
+			if err != nil {
 				return nil, err
-			}
-			var self string
-			if raw != "" {
-				if err = json.Unmarshal([]byte(raw), &self); err != nil {
-					return nil, err
-				}
 			}
 			blocked = blocked || self != target.owner
 		}
@@ -327,6 +320,38 @@ func (a *App) applyMetadataBatch(ctx context.Context, items []metadataUpdate, ph
 	for _, g := range configuredGroupList(cfg) {
 		groups[toString(g["id"])] = g
 	}
+	// Unconfigured targets need a downloads row to be refreshable. Check
+	// them all in one query instead of one SELECT EXISTS per target.
+	needsCheck := make([]string, 0, len(items))
+	for _, item := range items {
+		if groups[item.target.id] == nil && !item.target.configured {
+			needsCheck = append(needsCheck, item.target.id)
+		}
+	}
+	hasDownloads := map[string]bool{}
+	if len(needsCheck) > 0 {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(needsCheck)), ",")
+		args := make([]any, len(needsCheck))
+		for i, id := range needsCheck {
+			args[i] = id
+		}
+		rows, err := a.db.Reader.QueryContext(ctx, `SELECT DISTINCT group_id FROM downloads WHERE group_id IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			hasDownloads[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	accepted := make([]bool, len(items))
 	for n, item := range items {
 		target := item.target
@@ -339,14 +364,8 @@ func (a *App) applyMetadataBatch(ctx context.Context, items []metadataUpdate, ph
 			if (pin != "" && pin != item.account) || owner != target.owner || group["suspended"] == true {
 				continue
 			}
-		} else {
-			var exists bool
-			if err = a.db.Reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM downloads WHERE group_id=?)`, target.id).Scan(&exists); err != nil {
-				return nil, err
-			}
-			if !exists {
-				continue
-			}
+		} else if !hasDownloads[target.id] {
+			continue
 		}
 		accepted[n] = true
 	}

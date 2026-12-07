@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/botnick/telegram-media-downloader/core-service/internal/backup"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/engine"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/version"
 )
@@ -165,30 +168,56 @@ func (a *App) handleAPIVersionCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if expected := strings.TrimSpace(os.Getenv("TGDL_METRICS_TOKEN")); expected != "" && r.URL.Query().Get("token") != expected {
+	if expected := strings.TrimSpace(os.Getenv("TGDL_METRICS_TOKEN")); expected != "" {
+		if r.URL.Query().Get("token") != expected {
+			writePlainText(w, http.StatusUnauthorized, "text/plain; charset=utf-8", "# unauthorized\n")
+			return
+		}
+	} else if !metricsFromLoopback(r) {
+		// No token configured: only a direct loopback scrape may read
+		// metrics. Scraping from another host needs TGDL_METRICS_TOKEN.
 		writePlainText(w, http.StatusUnauthorized, "text/plain; charset=utf-8", "# unauthorized\n")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	uptime := int64(time.Since(processStartedAt).Seconds())
-	var body strings.Builder
-	gauges, err := a.engineGauges(r.Context())
-	for _, m := range []struct {
-		name, help string
-		value      int
-	}{
-		{"tgdl_accounts_loaded", "Telegram accounts currently loaded.", gauges.Accounts},
-		{"tgdl_active_downloads", "Downloads currently in flight.", gauges.Active},
-		{"tgdl_queue_size", "Current downloader queue depth (high + normal lanes).", gauges.Queue},
-		{"tgdl_workers", "Active downloader worker count.", gauges.Workers},
-	} {
-		body.WriteString("# HELP " + m.name + " " + m.help + "\n# TYPE " + m.name + " gauge\n")
-		// An unreadable queue leaves the series absent rather than reporting
-		// an invented zero.
-		if err == nil {
-			body.WriteString(m.name + " " + strconv.Itoa(m.value) + "\n")
+	gauges, gaugesErr := a.engineGauges(ctx)
+	samples := []metricSample{
+		{name: "tgdl_accounts_loaded", help: "Telegram accounts currently loaded.", kind: "gauge", value: int64(gauges.Accounts), ok: gaugesErr == nil},
+		{name: "tgdl_active_downloads", help: "Downloads currently in flight.", kind: "gauge", value: int64(gauges.Active), ok: gaugesErr == nil},
+		{name: "tgdl_queue_size", help: "Current downloader queue depth (high + normal lanes).", kind: "gauge", value: int64(gauges.Queue), ok: gaugesErr == nil},
+		{name: "tgdl_workers", help: "Active downloader worker count.", kind: "gauge", value: int64(gauges.Workers), ok: gaugesErr == nil},
+	}
+	if free, err := backup.FreeBytes(a.downloadsDir); err == nil {
+		samples = append(samples, metricSample{name: "tgdl_downloads_free_bytes", help: "Free bytes on the downloads volume.", kind: "gauge", value: int64(free), ok: true})
+	}
+	if total, err := a.catalogBytes(ctx); err == nil {
+		samples = append(samples, metricSample{name: "tgdl_library_bytes", help: "Catalogued library bytes, each shared file counted once.", kind: "gauge", value: total, ok: true})
+	}
+	if size, ok := dbFileBytes(filepath.Join(a.dataDir, "db.sqlite")); ok {
+		samples = append(samples, metricSample{name: "tgdl_database_bytes", help: "Size of the application database file.", kind: "gauge", value: size, ok: true})
+		if wal, ok := walFileBytes(filepath.Join(a.dataDir, "db.sqlite-wal")); ok {
+			samples = append(samples, metricSample{name: "tgdl_database_wal_bytes", help: "Size of the database write-ahead log.", kind: "gauge", value: wal, ok: true})
 		}
+	}
+	// Counters are always available; a value the server cannot read is
+	// left out rather than reported as an invented zero.
+	samples = append(samples, metricSample{name: "tgdl_disk_rotation_deleted_total", help: "Downloads deleted by disk rotation since boot.", kind: "counter", value: a.diskRotationDeleted.Load(), ok: true})
+	if failed, err := a.backupFailedJobs24h(ctx); err == nil {
+		samples = append(samples, metricSample{name: "tgdl_backup_failed_jobs_24h", help: "Backup jobs that failed in the last 24 hours.", kind: "gauge", value: failed, ok: true})
+	}
+	if a.monitor != nil {
+		samples = append(samples, metricSample{name: "tgdl_floodwait_gated_accounts", help: "Accounts whose Telegram FloodWait gate is still open.", kind: "gauge", value: int64(a.monitor.FloodGatedAccounts()), ok: true})
+	}
+	var body strings.Builder
+	for _, m := range samples {
+		if !m.ok {
+			continue
+		}
+		body.WriteString("# HELP " + m.name + " " + m.help + "\n# TYPE " + m.name + " " + m.kind + "\n" + m.name + " " + strconv.FormatInt(m.value, 10) + "\n")
 	}
 	body.WriteString(
 		"# TYPE process_resident_memory_bytes gauge\n" +
@@ -198,6 +227,53 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			"# TYPE process_uptime_seconds counter\n" +
 			"process_uptime_seconds " + strconv.FormatInt(uptime, 10) + "\n")
 	writePlainText(w, http.StatusOK, "text/plain; charset=utf-8; version=0.0.4", body.String())
+}
+
+// metricsFromLoopback mirrors the local-bootstrap rule: a request that
+// arrived through a proxy is never local, and only a loopback TCP peer is.
+func metricsFromLoopback(r *http.Request) bool {
+	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+type metricSample struct {
+	name, help, kind string
+	value            int64
+	ok               bool
+}
+
+// dbFileBytes reports a file's size; ok is false when it cannot be read.
+func dbFileBytes(path string) (int64, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	return info.Size(), true
+}
+
+// walFileBytes reports the WAL size; a missing WAL file is genuinely 0.
+func walFileBytes(path string) (int64, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, true
+		}
+		return 0, false
+	}
+	return info.Size(), true
+}
+
+func (a *App) backupFailedJobs24h(ctx context.Context) (int64, error) {
+	var failed int64
+	err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_jobs WHERE status='failed' AND finished_at>?`, time.Now().Add(-24*time.Hour).UnixMilli()).Scan(&failed)
+	return failed, err
 }
 
 func (a *App) engineGauges(ctx context.Context) (engine.Gauges, error) {

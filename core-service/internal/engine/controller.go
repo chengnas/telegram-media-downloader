@@ -164,6 +164,30 @@ func (c *Controller) AccountFloodWaitUntil(accountID string) time.Time {
 	return gated.FloodWaitUntil()
 }
 
+// FloodGatedAccounts counts the accounts whose FloodWait gate is still open:
+// Telegram is refusing requests for them until the gate reopens.
+func (c *Controller) FloodGatedAccounts() int {
+	c.mu.Lock()
+	run := c.run
+	c.mu.Unlock()
+	if run == nil {
+		return 0
+	}
+	select {
+	case <-run.done:
+		return 0
+	default:
+	}
+	now := time.Now()
+	gated := 0
+	for _, account := range run.accounts {
+		if g, ok := account.(interface{ FloodWaitUntil() time.Time }); ok && g.FloodWaitUntil().After(now) {
+			gated++
+		}
+	}
+	return gated
+}
+
 // MessageArchiver sees every new or edited message (with or without media,
 // service messages included) while the engine observes updates, before any
 // media filter. It must be quick and must not fail the update: the message
@@ -558,6 +582,46 @@ func (c *Controller) DismissJob(ctx context.Context, key string) (bool, error) {
 		c.wake(run)
 	}
 	return ok, err
+}
+
+// BatchJobs applies one queue action to many keys in a single store
+// transaction and reports the keys it did not apply to, so the API can
+// keep its per-key "not applicable" answers without one round trip per
+// key. A batch cancel also stops the in-flight transport of any
+// processing row it cancelled, mirroring CancelJob.
+func (c *Controller) BatchJobs(ctx context.Context, action string, keys []string) (int, []string, error) {
+	run, err := c.queueRun()
+	if err != nil {
+		return 0, nil, err
+	}
+	matched, err := c.work.BatchJobs(ctx, action, keys)
+	if err != nil {
+		return 0, nil, err
+	}
+	if action == "cancel" && len(matched) > 0 {
+		if ids, queryErr := c.work.CancelledJobIDs(ctx, matched); queryErr == nil {
+			for _, id := range ids {
+				run.mu.Lock()
+				cancel := run.active[id]
+				run.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}
+	}
+	c.wake(run)
+	applied := map[string]bool{}
+	for _, key := range matched {
+		applied[key] = true
+	}
+	failed := make([]string, 0)
+	for _, key := range keys {
+		if !applied[key] {
+			failed = append(failed, key)
+		}
+	}
+	return len(matched), failed, nil
 }
 
 func (c *Controller) ClearFinished(ctx context.Context) error {
@@ -1042,16 +1106,47 @@ func (c *Controller) accept(ctx context.Context, run *running, accountID string,
 	}
 	return nil
 }
+
+// maxTotalFloodWait caps the cumulative FloodWait budget of one queued
+// item. A FloodWait never spends a retry attempt, so without a cap an
+// item could wait forever; beyond the cap it fails and a manual retry
+// starts a fresh budget.
+const maxTotalFloodWait = 24 * time.Hour
+
+// maxIdleClaimDelay caps how long an idle worker sleeps between claim
+// polls. Enqueues and queue actions wake workers immediately, so a long
+// sleep only delays recovery from a missed wake — and only by this much.
+const maxIdleClaimDelay = 30 * time.Second
+
+func nextIdleDelay(d time.Duration) time.Duration {
+	if d >= maxIdleClaimDelay {
+		return maxIdleClaimDelay
+	}
+	d *= 2
+	if d > maxIdleClaimDelay {
+		return maxIdleClaimDelay
+	}
+	return d
+}
+
 func (c *Controller) worker(run *running, index int) {
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	// Idle workers poll for work. Enqueues, queue actions and scaler
+	// growth all wake them, so an idle worker can sleep longer between
+	// polls: the delay doubles from 1s up to the cap and resets as soon
+	// as work is claimed. The timer only covers a missed wake.
+	idleDelay := time.Second
 	for run.ctx.Err() == nil {
 		if index >= int(run.target.Load()) {
 			// Parked by the scaler: claim nothing until the target grows.
+			// Deliberately do NOT listen on run.wake here: the wake channel
+			// is shared with the active workers and holds one token, so a
+			// parked worker consuming an enqueue wake would starve the
+			// workers that can actually claim the work. Parked workers
+			// re-check the target every second instead.
 			select {
 			case <-run.ctx.Done():
 				return
-			case <-tick.C:
+			case <-time.After(time.Second):
 			}
 			continue
 		}
@@ -1067,10 +1162,13 @@ func (c *Controller) worker(run *running, index int) {
 			case <-run.ctx.Done():
 				return
 			case <-run.wake:
-			case <-tick.C:
+				idleDelay = time.Second
+			case <-time.After(idleDelay):
+				idleDelay = nextIdleDelay(idleDelay)
 			}
 			continue
 		}
+		idleDelay = time.Second
 		ctx, cancel := context.WithCancel(run.ctx)
 		ctx = WithOrigin(ctx, work.Origin)
 		progress := &transferStats{started: time.Now()}
@@ -1155,16 +1253,29 @@ func (c *Controller) worker(run *running, index int) {
 		delete(run.activeOrigin, work.ID)
 		delete(run.progress, work.ID)
 		run.mu.Unlock()
+		finishCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		retry := time.Time{}
 		flooded := false
 		if d, ok := tgerr.AsFloodWait(err); ok && !wasCancelled {
 			// Telegram asked this account to wait: reschedule after the wait
-			// without spending one of the item's retry attempts.
-			retry, flooded = time.Now().Add(d+time.Second), true
+			// without spending one of the item's retry attempts. The wait
+			// is cumulative per item and capped: beyond the cap the item
+			// fails instead of waiting forever, and a manual retry starts
+			// a fresh budget.
+			total, addErr := c.work.AddFloodWait(finishCtx, work.ID, work.Generation, d)
+			switch {
+			case addErr != nil:
+				// The budget write failed; reschedule as before so a
+				// transient DB error cannot turn a FloodWait into a failure.
+				retry, flooded = time.Now().Add(d+time.Second), true
+			case total > maxTotalFloodWait:
+				err = fmt.Errorf("telegram flood wait exceeded %s total (%s this time, %s accumulated): %w", maxTotalFloodWait, d, total, err)
+			default:
+				retry, flooded = time.Now().Add(d+time.Second), true
+			}
 		} else if err != nil && !errors.Is(err, errFiltered) && !wasCancelled && work.Attempts < run.maxAttempts {
 			retry = time.Now().Add(time.Second * time.Duration(1<<min(work.Attempts-1, 8)))
 		}
-		finishCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		finishErr := c.work.Finish(finishCtx, work, err, wasCancelled || flooded, retry)
 		stop()
 		if finishErr != nil {

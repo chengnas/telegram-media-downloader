@@ -69,10 +69,20 @@ func (a *App) statsPayload(ctx context.Context) (map[string]any, bool) {
 		// Node releases saved apiId as a JSON number.
 		apiConfigured = number(telegramCfg["apiId"], 0) > 0 && stringOr(telegramCfg["apiHash"], "") != ""
 	}
-	return map[string]any{
+	stats := map[string]any{
 		"accounts": accounts, "apiConfigured": apiConfigured, "diskUsage": totalSize,
 		"diskUsageFormatted": formatBytes(totalSize), "enabledGroups": enabled, "maxDiskSize": maxDisk,
 		"peerStats": peerStats, "telegramConnected": false, "totalFiles": totalFiles,
 		"totalGroups": len(groups), "totalSize": totalSize,
-	}, true
+	}
+	// The dashboard used to poll /api/space every 15s for this; the
+	// stats_update push now carries it, so the poll can go away.
+	// Best-effort: a failed free-space read must not drop the whole push.
+	if info, err := a.remainingSpace(ctx); err == nil {
+		stats["remaining"] = info.Remaining
+		stats["remainingSource"] = info.Source
+		stats["capRemaining"] = info.CapRemaining
+		stats["filesystemFree"] = info.FilesystemFree
+	}
+	return stats, true
 }

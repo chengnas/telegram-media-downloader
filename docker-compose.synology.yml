@@ -9,7 +9,13 @@ services:
     pull_policy: always
     container_name: telegram-downloader
     restart: unless-stopped
-    stop_grace_period: 60s
+    # The server shuts down within 20 s (cmd/tgdl-server/main.go); 25 s
+    # leaves headroom without waiting out a full minute on every stop.
+    stop_grace_period: 25s
+    # The entrypoint needs root to repair bind-mount ownership, then drops
+    # to uid 1000 itself. The image default USER is node; this keeps the
+    # repair working.
+    user: "0:0"
     ports:
       # Container always listens on 3000; change the host side in .env.
       - "${TGDL_PORT:-3000}:3000"
@@ -33,6 +39,9 @@ services:
       # Optional NSFW sidecar (tgdl-nsfw service below). Empty = not used.
       - TGDL_NSFW_SIDECAR_URL=${TGDL_NSFW_SIDECAR_URL:-}
       - TGDL_NSFW_API_TOKEN=${TGDL_NSFW_API_TOKEN:-}
+      # Default is ~75% of the 2g container limit below; if TGDL_MEM_LIMIT
+      # changes, set GOMEMLIMIT to ~75% of the new limit.
+      - GOMEMLIMIT=${GOMEMLIMIT:-1536MiB}
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       # The autoheal service restarts the container if it stops answering.
@@ -47,6 +56,7 @@ services:
       resources:
         limits:
           memory: ${TGDL_MEM_LIMIT:-2g}
+          cpus: ${TGDL_CPUS:-2}
         reservations:
           memory: 256m
     logging:
@@ -68,7 +78,7 @@ services:
       - AUTOHEAL_CONTAINER_LABEL=autoheal
       - AUTOHEAL_INTERVAL=30
       - AUTOHEAL_START_PERIOD=60
-      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=60
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=25
       - TZ=${TZ:-UTC}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -106,6 +116,12 @@ services:
       - WATCHTOWER_INCLUDE_RESTARTING=true
       - WATCHTOWER_NO_STARTUP_MESSAGE=true
       - TZ=${TZ:-UTC}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"
 
   # Optional NSFW scanning (Maintenance → NSFW review). To enable it,
   # uncomment this service and the volumes: block below, set

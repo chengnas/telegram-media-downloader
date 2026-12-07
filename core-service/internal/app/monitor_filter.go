@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -13,15 +14,167 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+// monitorGroup is one configured group with its per-message filters
+// pre-indexed, so the hot monitor path does no JSON decoding or linear
+// scans: group lookup is a map hit and user/topic membership is a set hit.
+type monitorGroup struct {
+	id             string
+	name           string
+	enabled        bool
+	suspended      bool
+	monitorAccount string
+	ownerPeerID    string
+	filters        map[string]any
+	trackEnabled   bool
+	trackMode      string
+	trackedIDs     map[string]bool
+	trackedNames   map[string]bool
+	topicsEnabled  bool
+	topicsMode     string
+	topicIDs       map[int]bool
+}
+
+// monitorConfig is a parsed snapshot of the monitor-relevant config. It is
+// rebuilt only when the stored config JSON changes (monitorSnapshot), so
+// per-message filtering works on already-parsed values.
+type monitorConfig struct {
+	groups             map[string]*monitorGroup
+	globalTrackedIDs   map[string]bool
+	globalTrackedNames map[string]bool
+	diskManagement     map[string]any
+	sizeExempt         map[string]bool
+}
+
+func newMonitorConfig(cfg map[string]any) *monitorConfig {
+	mc := &monitorConfig{
+		groups:             map[string]*monitorGroup{},
+		globalTrackedIDs:   map[string]bool{},
+		globalTrackedNames: map[string]bool{},
+		sizeExempt:         map[string]bool{},
+	}
+	if cfg == nil {
+		return mc
+	}
+	for _, g := range configuredGroupList(cfg) {
+		id := toString(g["id"])
+		if id == "" {
+			continue
+		}
+		if _, ok := mc.groups[id]; ok {
+			continue // first entry wins, like the linear scans did
+		}
+		mg := &monitorGroup{
+			id: id, name: toString(g["name"]),
+			enabled: g["enabled"] == true, suspended: g["suspended"] == true,
+			monitorAccount: toString(g["monitorAccount"]), ownerPeerID: toString(g["ownerPeerId"]),
+		}
+		if filters, ok := g["filters"].(map[string]any); ok {
+			mg.filters = filters
+		}
+		if users, ok := g["trackUsers"].(map[string]any); ok {
+			mg.trackEnabled = users["enabled"] == true
+			mg.trackMode = toString(users["mode"])
+			mg.trackedIDs, mg.trackedNames = trackedUserSets(users["users"])
+		}
+		if topics, ok := g["topics"].(map[string]any); ok {
+			mg.topicsEnabled = topics["enabled"] == true
+			mg.topicsMode = toString(topics["mode"])
+			mg.topicIDs = map[int]bool{}
+			if ids, ok := topics["ids"].([]any); ok {
+				for _, raw := range ids {
+					mg.topicIDs[int(number(raw, 0))] = true
+				}
+			}
+		}
+		mc.groups[id] = mg
+	}
+	mc.globalTrackedIDs, mc.globalTrackedNames = trackedUserSets(cfg["globalTrackedUsers"])
+	if dm, ok := cfg["diskManagement"].(map[string]any); ok {
+		mc.diskManagement = dm
+		if ids, ok := dm["sizeLimitExemptGroups"].([]any); ok {
+			for _, raw := range ids {
+				if id, ok := raw.(string); ok && id != "" {
+					mc.sizeExempt[id] = true
+				}
+			}
+		}
+	}
+	return mc
+}
+
+// trackedUserSets indexes a tracked-users list by id and by lowercased
+// username (without a leading @), matching the old linear scan: an entry
+// matches on either its id or its username.
+func trackedUserSets(value any) (map[string]bool, map[string]bool) {
+	ids := map[string]bool{}
+	names := map[string]bool{}
+	list, _ := value.([]any)
+	for _, raw := range list {
+		u, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id := toString(u["id"]); id != "" {
+			ids[id] = true
+		}
+		if name := strings.TrimPrefix(toString(u["username"]), "@"); name != "" {
+			names[strings.ToLower(name)] = true
+		}
+	}
+	return ids, names
+}
+
+// monitorSnapshot returns the parsed monitor config, rebuilding it only
+// when the stored config JSON changed. The raw-string comparison is the
+// invalidation: every config writer goes through the kv row, so a changed
+// row always rebuilds and an unchanged row never re-parses.
+func (a *App) monitorSnapshot(ctx context.Context) (*monitorConfig, error) {
+	var raw string
+	err := a.db.Writer.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = 'config'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		raw = ""
+	} else if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	a.monitorMu.RLock()
+	if a.monitorCfg != nil && a.monitorCfgRaw == raw {
+		mc := a.monitorCfg
+		a.monitorMu.RUnlock()
+		return mc, nil
+	}
+	a.monitorMu.RUnlock()
+	var cfg map[string]any
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return nil, fmt.Errorf("decode config: %w", err)
+		}
+	}
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	mc := newMonitorConfig(cfg)
+	a.monitorMu.Lock()
+	a.monitorCfg, a.monitorCfgRaw = mc, raw
+	a.monitorMu.Unlock()
+	return mc, nil
+}
+
 func (a *App) monitorFilter(ctx context.Context, accountID string, message *tg.Message, updates tg.UpdatesClass) (engine.Target, bool, error) {
-	cfg, err := a.config.Load(ctx)
+	mc, err := a.monitorSnapshot(ctx)
 	if err != nil {
 		return engine.Target{}, false, err
 	}
-	return a.monitorFilterConfig(ctx, cfg, accountID, message, updates)
+	return a.monitorFilterSnapshot(ctx, mc, accountID, message, updates)
 }
 
+// monitorFilterConfig keeps the old entry point for callers that already
+// hold a config map (URL ingestion, queued work): the snapshot is built
+// from the supplied map instead of the cached one.
 func (a *App) monitorFilterConfig(ctx context.Context, cfg map[string]any, accountID string, message *tg.Message, updates tg.UpdatesClass) (engine.Target, bool, error) {
+	return a.monitorFilterSnapshot(ctx, newMonitorConfig(cfg), accountID, message, updates)
+}
+
+func (a *App) monitorFilterSnapshot(ctx context.Context, mc *monitorConfig, accountID string, message *tg.Message, updates tg.UpdatesClass) (engine.Target, bool, error) {
 	media, err := telegram.MessageAttachment(message)
 	if err != nil {
 		return engine.Target{}, false, err
@@ -35,62 +188,39 @@ func (a *App) monitorFilterConfig(ctx context.Context, cfg map[string]any, accou
 	case *tg.PeerUser:
 		rawID = strconv.FormatInt(peer.UserID, 10)
 	}
-	groups, _ := cfg["groups"].([]any)
-	var group map[string]any
 	// Prefer an exact marked ID over historical unsigned IDs.
-	for _, raw := range groups {
-		g, ok := raw.(map[string]any)
-		if ok && toString(g["id"]) == media.GroupID {
-			group = g
-			break
-		}
-	}
+	group := mc.groups[media.GroupID]
 	if group == nil {
-		for _, raw := range groups {
-			g, ok := raw.(map[string]any)
-			if ok && toString(g["id"]) == rawID {
-				group = g
-				break
-			}
-		}
+		group = mc.groups[rawID]
 	}
-	if group == nil || (group["enabled"] != true && engine.Origin(ctx) != "history" && engine.Origin(ctx) != "url" && engine.Origin(ctx) != "stories") || group["suspended"] == true {
+	if group == nil || (!group.enabled && engine.Origin(ctx) != "history" && engine.Origin(ctx) != "url" && engine.Origin(ctx) != "stories") || group.suspended {
 		return engine.Target{}, false, nil
 	}
-	if pin := toString(group["monitorAccount"]); pin != "" && pin != accountID {
+	if group.monitorAccount != "" && group.monitorAccount != accountID {
 		return engine.Target{}, false, nil
 	}
-	if peer := toString(group["ownerPeerId"]); peer != "" && peer != "local" {
-		var raw string
-		err := a.db.Reader.QueryRowContext(ctx, `SELECT value FROM kv WHERE key='peer_id'`).Scan(&raw)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if group.ownerPeerID != "" && group.ownerPeerID != "local" {
+		self, err := a.selfPeerID(ctx)
+		if err != nil {
 			return engine.Target{}, false, err
 		}
-		var self string
-		if err == nil {
-			if err = json.Unmarshal([]byte(raw), &self); err != nil {
-				return engine.Target{}, false, err
-			}
-		}
-		if self != peer {
+		if self != group.ownerPeerID {
 			return engine.Target{}, false, nil
 		}
 	}
 	// An explicit message link selects its media regardless of subscription
 	// filters. Account pinning, suspension and peer ownership still apply.
 	if engine.Origin(ctx) == "url" || engine.Origin(ctx) == "stories" {
-		return engine.Target{ID: toString(group["id"]), Name: toString(group["name"])}, true, nil
+		return engine.Target{ID: group.id, Name: group.name}, true, nil
 	}
-	filters, _ := group["filters"].(map[string]any)
 	key := media.FilterKey()
-	if filters[key] == false || (key == "stickers" && filters[key] != true) {
+	if group.filters[key] == false || (key == "stickers" && group.filters[key] != true) {
 		return engine.Target{}, false, nil
 	}
-	if oversized(cfg, key, media, toString(group["id"])) {
+	if mc.oversized(key, media, group.id) {
 		return engine.Target{}, false, nil
 	}
-	users, _ := group["trackUsers"].(map[string]any)
-	if users["enabled"] == true && users["mode"] != "all" {
+	if group.trackEnabled && group.trackMode != "all" {
 		sender := ""
 		if peer, ok := message.FromID.(*tg.PeerUser); ok {
 			sender = strconv.FormatInt(peer.UserID, 10)
@@ -110,39 +240,30 @@ func (a *App) monitorFilterConfig(ctx context.Context, cfg map[string]any, accou
 			}
 		}
 		tracked := false
-		for _, value := range []any{users["users"], cfg["globalTrackedUsers"]} {
-			list, _ := value.([]any)
-			for _, raw := range list {
-				if u, ok := raw.(map[string]any); ok {
-					if sender != "" && toString(u["id"]) == sender || username != "" && strings.EqualFold(strings.TrimPrefix(toString(u["username"]), "@"), username) {
-						tracked = true
-					}
-				}
+		if sender != "" && (group.trackedIDs[sender] || mc.globalTrackedIDs[sender]) {
+			tracked = true
+		}
+		if username != "" {
+			lower := strings.ToLower(username)
+			if group.trackedNames[lower] || mc.globalTrackedNames[lower] {
+				tracked = true
 			}
 		}
-		if users["mode"] == "whitelist" && !tracked || users["mode"] == "blacklist" && tracked {
+		if group.trackMode == "whitelist" && !tracked || group.trackMode == "blacklist" && tracked {
 			return engine.Target{}, false, nil
 		}
 	}
-	topics, _ := group["topics"].(map[string]any)
-	if reply, ok := message.ReplyTo.(*tg.MessageReplyHeader); ok && reply.ForumTopic && topics["enabled"] == true {
+	if reply, ok := message.ReplyTo.(*tg.MessageReplyHeader); ok && reply.ForumTopic && group.topicsEnabled {
 		topic := reply.ReplyToMsgID
 		if reply.ReplyToTopID != 0 {
 			topic = reply.ReplyToTopID
 		}
-		listed := false
-		ids, _ := topics["ids"].([]any)
-		for _, id := range ids {
-			if int(number(id, 0)) == topic {
-				listed = true
-				break
-			}
-		}
-		if topics["mode"] == "whitelist" && !listed || topics["mode"] == "blacklist" && listed {
+		listed := group.topicIDs[topic]
+		if group.topicsMode == "whitelist" && !listed || group.topicsMode == "blacklist" && listed {
 			return engine.Target{}, false, nil
 		}
 	}
-	return engine.Target{ID: toString(group["id"]), Name: toString(group["name"])}, true, nil
+	return engine.Target{ID: group.id, Name: group.name}, true, nil
 }
 
 // oversized applies diskManagement.maxVideoSize / maxImageSize (#131).
@@ -153,12 +274,27 @@ func oversized(cfg map[string]any, key string, media telegram.Attachment, groupI
 	if dm == nil || media.Identity.Size <= 0 {
 		return false
 	}
+	exempt := map[string]bool{}
 	if ids, ok := dm["sizeLimitExemptGroups"].([]any); ok {
 		for _, raw := range ids {
-			if id, ok := raw.(string); ok && id != "" && (id == groupID || id == media.GroupID) {
-				return false
+			if id, ok := raw.(string); ok && id != "" {
+				exempt[id] = true
 			}
 		}
+	}
+	return oversizedWith(dm, exempt, key, media, groupID)
+}
+
+func (mc *monitorConfig) oversized(key string, media telegram.Attachment, groupID string) bool {
+	if mc.diskManagement == nil || media.Identity.Size <= 0 {
+		return false
+	}
+	return oversizedWith(mc.diskManagement, mc.sizeExempt, key, media, groupID)
+}
+
+func oversizedWith(dm map[string]any, exempt map[string]bool, key string, media telegram.Attachment, groupID string) bool {
+	if exempt[groupID] || exempt[media.GroupID] {
+		return false
 	}
 	mime := strings.ToLower(media.Facts.Mime)
 	var limit int64

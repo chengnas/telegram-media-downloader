@@ -181,37 +181,30 @@ func (a *App) handleQueueBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "action must be one of: pause, resume, cancel, retry, dismiss")
 		return
 	}
-	okCount := 0
+	// One store transaction for the whole batch instead of one round trip
+	// per key; the store reports which keys the action applied to.
+	keys := make([]string, 0, len(body.Keys))
 	failed := make([]map[string]any, 0)
+	seen := map[string]bool{}
 	for _, raw := range body.Keys {
 		key := strings.TrimSpace(toString(raw))
 		if key == "" {
 			failed = append(failed, map[string]any{"key": raw, "reason": "empty key"})
 			continue
 		}
-		var ok bool
-		var err error
-		switch body.Action {
-		case "pause":
-			ok, err = a.monitor.PauseJob(r.Context(), key)
-		case "resume":
-			ok, err = a.monitor.ResumeJob(r.Context(), key)
-		case "cancel":
-			ok, err = a.monitor.CancelJob(r.Context(), key)
-		case "retry":
-			ok, err = a.monitor.RetryJob(r.Context(), key)
-		case "dismiss":
-			ok, err = a.monitor.DismissJob(r.Context(), key)
+		if seen[key] {
+			continue
 		}
-		if err != nil {
-			writeQueueError(w, err)
-			return
-		}
-		if ok {
-			okCount++
-		} else {
-			failed = append(failed, map[string]any{"key": key, "reason": "not applicable"})
-		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	okCount, unmatched, err := a.monitor.BatchJobs(r.Context(), body.Action, keys)
+	if err != nil {
+		writeQueueError(w, err)
+		return
+	}
+	for _, key := range unmatched {
+		failed = append(failed, map[string]any{"key": key, "reason": "not applicable"})
 	}
 	queueChanged(a, map[string]any{"op": "batch", "action": body.Action, "ok": okCount, "failed": len(failed)})
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "ok": okCount, "failed": failed})

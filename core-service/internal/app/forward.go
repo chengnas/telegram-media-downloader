@@ -167,8 +167,8 @@ func (a *App) queueForward(job forwardJob) {
 		return
 	}
 	defer tx.Rollback()
-	var queued int
-	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tgdl_forward_queue WHERE status IN ('pending','processing')`).Scan(&queued); err != nil {
+	queued, err := forwardPendingCount(ctx, tx)
+	if err != nil {
 		_ = tx.Rollback()
 		a.forwardFailed(job, "", err)
 		return
@@ -245,9 +245,13 @@ func (a *App) updateForwardReservation(ctx context.Context, job forwardJob, stat
 		completedAt = 0
 	}
 	if job.queueID > 0 {
-		_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status=?,reason=?,stage=?,record_id=?,file_path=?,destinations_json=?,attempts=?,retry_at=?,updated_at=?,completed_at=? WHERE id=?`, status, reason, job.stage, job.recordID, job.path, mustJSON(job.destinations), job.attempts, job.retryAt, now, completedAt, job.queueID)
+		if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status=?,reason=?,stage=?,record_id=?,file_path=?,destinations_json=?,attempts=?,retry_at=?,updated_at=?,completed_at=? WHERE id=?`, status, reason, job.stage, job.recordID, job.path, mustJSON(job.destinations), job.attempts, job.retryAt, now, completedAt, job.queueID); err != nil {
+			a.logf("forward reservation update failed (queue %d): %v", job.queueID, err)
+		}
 	} else {
-		_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status=?,reason=?,stage=?,record_id=?,file_path=?,destinations_json=?,attempts=?,retry_at=?,updated_at=?,completed_at=? WHERE history_id=?`, status, reason, job.stage, job.recordID, job.path, mustJSON(job.destinations), job.attempts, job.retryAt, now, completedAt, job.historyID)
+		if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status=?,reason=?,stage=?,record_id=?,file_path=?,destinations_json=?,attempts=?,retry_at=?,updated_at=?,completed_at=? WHERE history_id=?`, status, reason, job.stage, job.recordID, job.path, mustJSON(job.destinations), job.attempts, job.retryAt, now, completedAt, job.historyID); err != nil {
+			a.logf("forward reservation update failed (history %d): %v", job.historyID, err)
+		}
 	}
 	a.notifyForwardQueue()
 }
@@ -457,7 +461,9 @@ func (a *App) blockForwardAccount(ctx context.Context, accountID string, wait ti
 		return
 	}
 	until := time.Now().Add(wait).UnixMilli()
-	_, _ = a.db.Writer.ExecContext(ctx, `INSERT INTO tgdl_forward_account_limits(account_id,blocked_until) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET blocked_until=MAX(blocked_until,excluded.blocked_until)`, accountID, until)
+	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO tgdl_forward_account_limits(account_id,blocked_until) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET blocked_until=MAX(blocked_until,excluded.blocked_until)`, accountID, until); err != nil {
+		a.logf("forward account block failed (%s): %v", accountID, err)
+	}
 }
 
 func (a *App) waitForwardAccount(ctx context.Context, accountID string) error {
@@ -519,7 +525,9 @@ func (a *App) claimForward(ctx context.Context) (*forwardJob, error) {
 
 func (a *App) failClaimedForward(ctx context.Context, id int64, reason string) {
 	now := time.Now().UnixMilli()
-	_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='failed',reason=?,updated_at=?,completed_at=? WHERE id=? AND status='processing'`, reason, now, now, id)
+	if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='failed',reason=?,updated_at=?,completed_at=? WHERE id=? AND status='processing'`, reason, now, now, id); err != nil {
+		a.logf("forward claim failure update failed (queue %d): %v", id, err)
+	}
 	a.notifyForwardQueue()
 }
 
@@ -1533,7 +1541,9 @@ func (a *App) forward(ctx context.Context, job forwardJob) {
 		}
 	}()
 	if job.historyID != 0 {
-		_, _ = a.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE tgdl_processing_attempts SET forward_status='processing',local_delete_status=CASE WHEN local_delete_status='pending' THEN 'pending' ELSE 'not_requested' END WHERE id=?`, job.historyID)
+		if _, err := a.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE tgdl_processing_attempts SET forward_status='processing',local_delete_status=CASE WHEN local_delete_status='pending' THEN 'pending' ELSE 'not_requested' END WHERE id=?`, job.historyID); err != nil {
+			a.logf("forward processing mark failed (history %d): %v", job.historyID, err)
+		}
 		a.notifyProcessingHistory()
 	}
 	globalConfig, err := a.config.Load(ctx)
@@ -1880,7 +1890,9 @@ func (a *App) persistForwardProgress(ctx context.Context, job forwardJob) {
 		return
 	}
 	raw, _ := json.Marshal(job.destinations)
-	_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET stage=?,destinations_json=?,updated_at=? WHERE id=?`, job.stage, string(raw), time.Now().UnixMilli(), job.queueID)
+	if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_forward_queue SET stage=?,destinations_json=?,updated_at=? WHERE id=?`, job.stage, string(raw), time.Now().UnixMilli(), job.queueID); err != nil {
+		a.logf("forward progress persist failed (queue %d): %v", job.queueID, err)
+	}
 	a.notifyForwardQueue()
 }
 
@@ -1914,166 +1926,188 @@ func (a *App) forwardToRoute(ctx context.Context, job *forwardJob, accountID str
 	}
 	directCaption := customCaption(settings) && (job.settings["scanRoute"] == "direct" || job.settings["scanRoute"] == "both" || job.settings["directForward"] == true && settings["protect"] != true || job.stage == "caption_edit_failed")
 	if (job.path == "" || job.stage == "native_forward" || job.stage == "caption_edit_failed") && (!customCaption(settings) || directCaption) && settings["protect"] != true && job.messageID > 0 {
-		sender, ok := a.forwarder.(nativeForwardSender)
-		var directErr error
-		var destinationMessageID int
-		var sentID int
-		requestIssued := false
-		request := telegram.ForwardMessageRequest{Source: job.groupID, Destination: destination, MessageID: job.messageID, TopicID: int(number(settings["destinationTopicId"], 0)), Protect: false}
-		if !ok {
-			directErr = errors.New("native Telegram forwarding is unavailable")
+		if handled, ok := a.directForwardToRoute(ctx, job, accountID, settings, destination, directCaption, deleteAfter); handled {
+			return ok
+		}
+	}
+	return a.uploadForwardToRoute(ctx, job, accountID, settings, destination, key, destWasBlocked)
+}
+
+// directForwardToRoute tries Telegram native forwarding first. It reports
+// (handled, ok): handled=false falls through to the upload path,
+// handled=true means the route is resolved and forwardToRoute returns ok.
+func (a *App) directForwardToRoute(ctx context.Context, job *forwardJob, accountID string, settings map[string]any, destination string, directCaption bool, deleteAfter bool) (handled, ok bool) {
+	sender, ok := a.forwarder.(nativeForwardSender)
+	var directErr error
+	var destinationMessageID int
+	var sentID int
+	requestIssued := false
+	request := telegram.ForwardMessageRequest{Source: job.groupID, Destination: destination, MessageID: job.messageID, TopicID: int(number(settings["destinationTopicId"], 0)), Protect: false}
+	if !ok {
+		directErr = errors.New("native Telegram forwarding is unavailable")
+	} else {
+		if directCaption {
+			caption, entities, captionErr := routeCaption(settings, *job)
+			if captionErr != nil {
+				return true, false
+			}
+			if i := job.routeIndex(); caption == "" && (i < 0 || job.destinations[i].DestinationMessageID == 0) {
+				request.DropMediaCaptions = true
+			} else {
+				request.EditCaption, request.Caption, request.Entities = true, caption, entities
+				request.ResultMessageID = &destinationMessageID
+				if i := job.routeIndex(); i >= 0 {
+					request.EditMessageID = job.destinations[i].DestinationMessageID
+				}
+			}
+		}
+		if waitErr := a.waitForwardAccount(ctx, accountID); waitErr != nil {
+			directErr = waitErr
 		} else {
-			if directCaption {
-				caption, entities, captionErr := routeCaption(settings, *job)
-				if captionErr != nil {
-					return false
-				}
-				if i := job.routeIndex(); caption == "" && (i < 0 || job.destinations[i].DestinationMessageID == 0) {
-					request.DropMediaCaptions = true
-				} else {
-					request.EditCaption, request.Caption, request.Entities = true, caption, entities
-					request.ResultMessageID = &destinationMessageID
-					if i := job.routeIndex(); i >= 0 {
-						request.EditMessageID = job.destinations[i].DestinationMessageID
-					}
-				}
-			}
-			if waitErr := a.waitForwardAccount(ctx, accountID); waitErr != nil {
-				directErr = waitErr
-			} else {
-				requestIssued = true
-				_, sentID, directErr = sender.ForwardMessage(ctx, accountID, request)
-			}
-			if destinationMessageID == 0 {
-				destinationMessageID = sentID
-			}
+			requestIssued = true
+			_, sentID, directErr = sender.ForwardMessage(ctx, accountID, request)
 		}
-		if i := job.routeIndex(); i >= 0 {
-			if destinationMessageID > 0 {
-				job.destinations[i].DestinationMessageID = destinationMessageID
-			}
-			if directErr != nil {
-				job.destinations[i].DirectFailed = true
-				job.destinations[i].Reason = "direct forward failed"
-				if requestIssued && ambiguousDeliveryError(directErr) {
-					job.destinations[i].Status = "uncertain"
-					job.destinations[i].Reason = "Telegram response was lost; delivery may have succeeded"
-				} else if !requestIssued && errors.Is(directErr, context.Canceled) {
-					job.destinations[i].Status = "pending"
-					job.destinations[i].Reason = "forward interrupted before Telegram request"
-					job.destinations[i].DirectFailed = false
-					job.retryBeforeSend = true
-					job.destinations[i].Method = "native_forward"
-				}
-				if job.destinations[i].Status != "pending" {
-					job.destinations[i].Method = "upload"
-				}
-			} else {
-				job.destinations[i].DirectFailed = false
-				job.destinations[i].Reason = ""
-				if directCaption {
-					job.destinations[i].Method = "caption_edit"
-				}
-			}
+		if destinationMessageID == 0 {
+			destinationMessageID = sentID
 		}
-		if directErr == nil {
-			return true
+	}
+	if i := job.routeIndex(); i >= 0 {
+		if destinationMessageID > 0 {
+			job.destinations[i].DestinationMessageID = destinationMessageID
 		}
-		if errors.Is(directErr, engine.ErrEngineNotRunning) {
-			if i := job.routeIndex(); i >= 0 {
+		if directErr != nil {
+			job.destinations[i].DirectFailed = true
+			job.destinations[i].Reason = "direct forward failed"
+			if requestIssued && ambiguousDeliveryError(directErr) {
+				job.destinations[i].Status = "uncertain"
+				job.destinations[i].Reason = "Telegram response was lost; delivery may have succeeded"
+			} else if !requestIssued && errors.Is(directErr, context.Canceled) {
 				job.destinations[i].Status = "pending"
-				job.destinations[i].Reason = "Waiting for monitor to start"
+				job.destinations[i].Reason = "forward interrupted before Telegram request"
 				job.destinations[i].DirectFailed = false
+				job.retryBeforeSend = true
 				job.destinations[i].Method = "native_forward"
-				if directCaption {
-					job.destinations[i].Method = "native_forward_edit"
-				}
-				if job.destinations[i].DestinationMessageID > 0 && directCaption {
-					job.destinations[i].Method = "caption_edit"
-				}
 			}
-			job.waitForEngine = true
-			return false
-		}
-		if !requestIssued && errors.Is(directErr, context.Canceled) {
-			a.persistForwardProgress(context.WithoutCancel(ctx), *job)
-			return false
-		}
-		if _, _, permanent := classifyAccessError(directErr); permanent {
-			job.noAutoRetry = true
-		}
-		if a.deferForwardFlood(ctx, job, directErr) {
-			i := job.routeIndex()
-			if i >= 0 {
-				job.destinations[i].DirectFailed = false
-				job.destinations[i].Method = "native_forward"
-				job.destinations[i].Reason = "Telegram requested a FloodWait; retry deferred"
+			if job.destinations[i].Status != "pending" {
+				job.destinations[i].Method = "upload"
 			}
-			a.persistForwardProgress(context.WithoutCancel(ctx), *job)
-			return false
+		} else {
+			job.destinations[i].DirectFailed = false
+			job.destinations[i].Reason = ""
+			if directCaption {
+				job.destinations[i].Method = "caption_edit"
+			}
 		}
-		a.persistForwardProgress(ctx, *job)
-		// The source may disallow native forwarding while still allowing the
-		// application account to download and send an accessible media file.
+	}
+	if directErr == nil {
+		return true, true
+	}
+	if errors.Is(directErr, engine.ErrEngineNotRunning) {
+		if i := job.routeIndex(); i >= 0 {
+			job.destinations[i].Status = "pending"
+			job.destinations[i].Reason = "Waiting for monitor to start"
+			job.destinations[i].DirectFailed = false
+			job.destinations[i].Method = "native_forward"
+			if directCaption {
+				job.destinations[i].Method = "native_forward_edit"
+			}
+			if job.destinations[i].DestinationMessageID > 0 && directCaption {
+				job.destinations[i].Method = "caption_edit"
+			}
+		}
+		job.waitForEngine = true
+		return true, false
+	}
+	if !requestIssued && errors.Is(directErr, context.Canceled) {
+		a.persistForwardProgress(context.WithoutCancel(ctx), *job)
+		return true, false
+	}
+	if _, _, permanent := classifyAccessError(directErr); permanent {
+		job.noAutoRetry = true
+	}
+	if a.deferForwardFlood(ctx, job, directErr) {
 		i := job.routeIndex()
-		// The forward may have landed (a message ID came back, or the response
-		// was lost): falling back to an upload could post it twice.
-		if destinationMessageID > 0 || requestIssued && ambiguousDeliveryError(directErr) {
-			return false
+		if i >= 0 {
+			job.destinations[i].DirectFailed = false
+			job.destinations[i].Method = "native_forward"
+			job.destinations[i].Reason = "Telegram requested a FloodWait; retry deferred"
 		}
-		if job.path == "" {
-			fallbackReason := "Direct forward was rejected; downloaded and uploaded instead: " + a.safeForwardReason(directErr.Error())
-			if i >= 0 {
-				job.destinations[i].FallbackReason = fallbackReason
-			}
-			job.stage = "fallback_download"
-			a.persistForwardProgress(ctx, *job)
-			if err := a.downloadForForward(ctx, job); err != nil {
-				if a.deferForwardFlood(ctx, job, err) {
-					return false
-				}
-				a.forwardFailed(*job, destination, fmt.Errorf("%s; fallback failed: %w", fallbackReason, err))
-				return false
-			}
-			if i >= 0 {
-				job.destinations[i].FallbackReason = fallbackReason
-			}
-			job.stage = "fallback_upload"
-			a.persistForwardProgress(ctx, *job)
-			return a.forwardToRoute(ctx, job, accountID, settings, deleteAfter)
+		a.persistForwardProgress(context.WithoutCancel(ctx), *job)
+		return true, false
+	}
+	a.persistForwardProgress(ctx, *job)
+	// The source may disallow native forwarding while still allowing the
+	// application account to download and send an accessible media file.
+	i := job.routeIndex()
+	// The forward may have landed (a message ID came back, or the response
+	// was lost): falling back to an upload could post it twice.
+	if destinationMessageID > 0 || requestIssued && ambiguousDeliveryError(directErr) {
+		return true, false
+	}
+	if job.path == "" {
+		fallbackReason := "Direct forward was rejected; downloaded and uploaded instead: " + a.safeForwardReason(directErr.Error())
+		if i >= 0 {
+			job.destinations[i].FallbackReason = fallbackReason
 		}
-		fallbackReason := "Direct forward was rejected; uploaded local media instead: " + a.safeForwardReason(directErr.Error())
+		job.stage = "fallback_download"
+		a.persistForwardProgress(ctx, *job)
+		if !a.downloadFallbackForForward(ctx, job, destination, fallbackReason) {
+			return true, false
+		}
+		if i >= 0 {
+			job.destinations[i].FallbackReason = fallbackReason
+		}
+		job.stage = "fallback_upload"
+		a.persistForwardProgress(ctx, *job)
+		return true, a.forwardToRoute(ctx, job, accountID, settings, deleteAfter)
+	}
+	fallbackReason := "Direct forward was rejected; uploaded local media instead: " + a.safeForwardReason(directErr.Error())
+	if i >= 0 {
+		job.destinations[i].FallbackReason = fallbackReason
+		job.destinations[i].Method = "upload"
+	}
+	probe, openErr := openMedia(a.downloadsDir, job.path)
+	if openErr == nil {
+		_ = probe.Close()
+	}
+	if openErr != nil {
+		fallbackReason := "Direct forward was rejected; local file unavailable, downloaded and uploaded instead: " + a.safeForwardReason(directErr.Error())
 		if i >= 0 {
 			job.destinations[i].FallbackReason = fallbackReason
 			job.destinations[i].Method = "upload"
 		}
-		probe, openErr := openMedia(a.downloadsDir, job.path)
-		if openErr == nil {
-			_ = probe.Close()
-		}
-		if openErr != nil {
-			fallbackReason := "Direct forward was rejected; local file unavailable, downloaded and uploaded instead: " + a.safeForwardReason(directErr.Error())
-			if i >= 0 {
-				job.destinations[i].FallbackReason = fallbackReason
-				job.destinations[i].Method = "upload"
-			}
-			job.path = ""
-			job.stage = "fallback_download"
-			a.persistForwardProgress(ctx, *job)
-			if err := a.downloadForForward(ctx, job); err != nil {
-				if a.deferForwardFlood(ctx, job, err) {
-					return false
-				}
-				a.forwardFailed(*job, destination, fmt.Errorf("%s; fallback failed: %w", fallbackReason, err))
-				return false
-			}
-			job.stage = "fallback_upload"
-			a.persistForwardProgress(ctx, *job)
-			return a.forwardToRoute(ctx, job, accountID, settings, deleteAfter)
+		job.path = ""
+		job.stage = "fallback_download"
+		a.persistForwardProgress(ctx, *job)
+		if !a.downloadFallbackForForward(ctx, job, destination, fallbackReason) {
+			return true, false
 		}
 		job.stage = "fallback_upload"
 		a.persistForwardProgress(ctx, *job)
+		return true, a.forwardToRoute(ctx, job, accountID, settings, deleteAfter)
 	}
+	job.stage = "fallback_upload"
+	a.persistForwardProgress(ctx, *job)
+	return false, false
+}
+
+// downloadFallbackForForward downloads the source media after a rejected
+// direct forward. It reports whether the download succeeded; a failure
+// is already recorded (deferred on FloodWait, failed otherwise).
+func (a *App) downloadFallbackForForward(ctx context.Context, job *forwardJob, destination, fallbackReason string) bool {
+	if err := a.downloadForForward(ctx, job); err != nil {
+		if a.deferForwardFlood(ctx, job, err) {
+			return false
+		}
+		a.forwardFailed(*job, destination, fmt.Errorf("%s; fallback failed: %w", fallbackReason, err))
+		return false
+	}
+	return true
+}
+
+// uploadForwardToRoute sends the local file after the direct forward was
+// rejected or skipped. It reports whether the destination received it.
+func (a *App) uploadForwardToRoute(ctx context.Context, job *forwardJob, accountID string, settings map[string]any, destination, key string, destWasBlocked bool) bool {
 	file, err := openMedia(a.downloadsDir, job.path)
 	if err != nil {
 		a.forwardFailed(*job, destination, fmt.Errorf("open downloaded file: %w", err))

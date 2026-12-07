@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="color-scheme" content="dark">
     <title>Telegram Downloader</title>
 
@@ -1291,6 +1291,7 @@
                                 <div class="flex gap-2">
                                     <select id="size-exempt-group" class="tg-input flex-1 min-w-0 text-sm" disabled><option value="" data-i18n="settings.size.groups_loading">Loading chats…</option></select>
                                     <button id="size-exempt-add" type="button" class="tg-btn text-sm" disabled data-i18n="settings.size.add">＋ Add</button>
+                                    <button id="size-exempt-retry" type="button" class="tg-btn-secondary text-sm hidden" data-i18n="settings.size.retry">Retry</button>
                                 </div>
                                 <div id="size-exempt-list" class="space-y-2 mt-2"></div>
                                 <p class="text-xs text-tg-textSecondary mt-1" data-i18n="settings.size.exceptions_help">These chats download videos and images of any size. The total disk cap still applies.</p>
@@ -4314,7 +4315,7 @@
             <span id="status-dot" class="w-2 h-2 rounded-full bg-gray-500 shrink-0"></span>
             <span id="status-state" class="text-tg-textSecondary" data-i18n="status.idle">Idle</span>
         </span>
-        <span id="engine-space" data-admin-only class="engine-space status-chip" aria-live="polite">剩余 --</span>
+        <span id="engine-space" data-admin-only class="engine-space status-chip" aria-live="polite" data-i18n="header.space_remaining" data-i18n-fallback="Remaining --">Remaining --</span>
         <span class="status-chip hidden md:inline-flex" data-admin-only>
             <i class="ri-download-cloud-2-line text-tg-textSecondary" aria-hidden="true"></i>
             <span class="text-tg-textSecondary" data-i18n="status.queue">Queue:</span>

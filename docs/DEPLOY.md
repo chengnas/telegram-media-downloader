@@ -47,7 +47,8 @@ What you get:
 The entrypoint starts as root only to fix ownership of the data folder and to
 join the group of a passed-through `/dev/dri`, then runs the server as the
 unprivileged `node` user (uid 1000, as in 2.x). Both the image and the Compose
-file allow 60 seconds for a clean shutdown.
+file allow 25 seconds for a clean shutdown (the server itself stops within
+20 s).
 
 Optional settings go in a `.env` file next to `docker-compose.yml`; start from
 [`.env.example`](https://github.com/botnick/telegram-media-downloader/blob/main/.env.example)

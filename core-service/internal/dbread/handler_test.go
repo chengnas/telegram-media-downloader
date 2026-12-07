@@ -1003,3 +1003,100 @@ func TestPeople(t *testing.T) {
 		t.Fatalf("name people=%v", body["people"])
 	}
 }
+
+func TestSearchEmptyQueryAndNarrowing(t *testing.T) {
+	h := NewHandler(makeDB(t), nil)
+	status, body := call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "   ", "limit": 50, "offset": 0,
+	})
+	if status != http.StatusOK || body["total"] != float64(0) {
+		t.Fatalf("empty query status=%d body=%v", status, body)
+	}
+	// Type narrowing: "b" matches b.mp4 as a video, not a.jpg as a photo.
+	status, body = call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "b", "type": "videos", "limit": 50, "offset": 0,
+	})
+	if status != http.StatusOK || body["total"] != float64(1) {
+		t.Fatalf("video search status=%d body=%v", status, body)
+	}
+	status, body = call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "b", "type": "images", "limit": 50, "offset": 0,
+	})
+	if status != http.StatusOK || body["total"] != float64(0) {
+		t.Fatalf("image search for a video status=%d body=%v", status, body)
+	}
+	// Group narrowing: c.pdf lives in group -2 only. (The search also
+	// matches group names, so "c" would hit "Cool Channel" in group -1.)
+	status, body = call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "pdf", "groupId": "-2", "limit": 50, "offset": 0,
+	})
+	if status != http.StatusOK || body["total"] != float64(1) {
+		t.Fatalf("group search status=%d body=%v", status, body)
+	}
+	status, body = call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "pdf", "groupId": "-1", "limit": 50, "offset": 0,
+	})
+	if status != http.StatusOK || body["total"] != float64(0) {
+		t.Fatalf("wrong-group search status=%d body=%v", status, body)
+	}
+	// Offset past the end still reports the total, with no rows.
+	status, body = call(t, http.HandlerFunc(h.Search), map[string]any{
+		"query": "b", "limit": 50, "offset": 10,
+	})
+	if status != http.StatusOK || body["total"] != float64(1) {
+		t.Fatalf("offset search status=%d body=%v", status, body)
+	}
+	if rows, _ := body["files"].([]any); len(rows) != 0 {
+		t.Fatalf("offset search files=%v", body["files"])
+	}
+}
+
+func TestDownloadsByIDsEmptyAndTooMany(t *testing.T) {
+	h := NewHandler(makeDB(t), nil)
+	status, body := call(t, http.HandlerFunc(h.DownloadsByIDs), map[string]any{
+		"ids": []int{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("empty ids status=%d body=%v", status, body)
+	}
+	if rows, _ := body["rows"].([]any); len(rows) != 0 {
+		t.Fatalf("empty ids rows=%v", body["rows"])
+	}
+	ids := make([]int, 0, 501)
+	for i := 1; i <= 501; i++ {
+		ids = append(ids, i)
+	}
+	status, _ = call(t, http.HandlerFunc(h.DownloadsByIDs), map[string]any{"ids": ids})
+	if status != http.StatusBadRequest {
+		t.Fatalf("501 ids status=%d, want 400", status)
+	}
+}
+
+func TestGroupDownloadIDsUnboundedAndEmpty(t *testing.T) {
+	h := NewHandler(makeDB(t), nil)
+	status, body := call(t, http.HandlerFunc(h.GroupDownloadIDs), map[string]any{
+		"groupId": "-1", "beforeId": 0, "limit": 10,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("status=%d body=%v", status, body)
+	}
+	rows, _ := body["rows"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["id"] != float64(2) || rows[1].(map[string]any)["id"] != float64(1) {
+		t.Fatalf("unbounded rows=%v", body["rows"])
+	}
+	status, body = call(t, http.HandlerFunc(h.GroupDownloadIDs), map[string]any{
+		"groupId": "-99", "beforeId": 0, "limit": 10,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("empty group status=%d body=%v", status, body)
+	}
+	if rows, _ := body["rows"].([]any); len(rows) != 0 {
+		t.Fatalf("empty group rows=%v", body["rows"])
+	}
+	status, _ = call(t, http.HandlerFunc(h.GroupDownloadIDs), map[string]any{
+		"groupId": "", "beforeId": 0, "limit": 10,
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("missing groupId status=%d, want 400", status)
+	}
+}

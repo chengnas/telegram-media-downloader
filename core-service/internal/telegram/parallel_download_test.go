@@ -74,7 +74,7 @@ func TestFetchParallelWritesPartsInOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &partServer{data: testFile(tc.size), failAt: -1}
 			var out bytes.Buffer
-			if err := fetchParallel(context.Background(), s, loc, tc.reported, tc.threads, &out); err != nil {
+			if err := fetchParallel(context.Background(), s, loc, tc.reported, tc.threads, &out, 0); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(out.Bytes(), s.data) {
@@ -87,10 +87,29 @@ func TestFetchParallelWritesPartsInOrder(t *testing.T) {
 	}
 }
 
+func TestFetchParallelResumesFromOffset(t *testing.T) {
+	loc := &tg.InputDocumentFileLocation{ID: 1}
+	for _, startOffset := range []int64{0, downloadPartSize, 2*downloadPartSize + 123, 5*downloadPartSize + 1234} {
+		s := &partServer{data: testFile(5*downloadPartSize + 1234), failAt: -1}
+		var out bytes.Buffer
+		if err := fetchParallel(context.Background(), s, loc, int64(len(s.data)), 4, &out, startOffset); err != nil {
+			t.Fatalf("offset %d: %v", startOffset, err)
+		}
+		if !bytes.Equal(out.Bytes(), s.data[startOffset:]) {
+			t.Fatalf("offset %d: wrote %d bytes, want %d", startOffset, out.Len(), int64(len(s.data))-startOffset)
+		}
+		for _, requested := range s.offsets {
+			if requested < startOffset/downloadPartSize*downloadPartSize {
+				t.Fatalf("offset %d: requested part at %d", startOffset, requested)
+			}
+		}
+	}
+}
+
 func TestFetchParallelUsesThreads(t *testing.T) {
 	s := &partServer{data: testFile(16 * downloadPartSize), failAt: -1}
 	slow := &slowParts{partServer: s, delay: 20 * time.Millisecond}
-	if err := fetchParallel(context.Background(), slow, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &bytes.Buffer{}); err != nil {
+	if err := fetchParallel(context.Background(), slow, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &bytes.Buffer{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if peak := s.peak.Load(); peak != 4 {
@@ -121,7 +140,7 @@ func (s *slowParts) UploadGetFile(ctx context.Context, req *tg.UploadGetFileRequ
 func TestFetchParallelStopsOnPartError(t *testing.T) {
 	s := &partServer{data: testFile(8 * downloadPartSize), failAt: 3 * downloadPartSize}
 	var out bytes.Buffer
-	err := fetchParallel(context.Background(), s, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &out)
+	err := fetchParallel(context.Background(), s, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &out, 0)
 	if err == nil || err.Error() != "part refused" {
 		t.Fatalf("err=%v", err)
 	}
@@ -142,7 +161,7 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 
 func TestFetchParallelStopsOnWriteError(t *testing.T) {
 	s := &partServer{data: testFile(8 * downloadPartSize), failAt: -1}
-	err := fetchParallel(context.Background(), s, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &failingWriter{after: 2})
+	err := fetchParallel(context.Background(), s, &tg.InputDocumentFileLocation{ID: 1}, int64(len(s.data)), 4, &failingWriter{after: 2}, 0)
 	if err == nil || err.Error() != "disk full" {
 		t.Fatalf("err=%v", err)
 	}

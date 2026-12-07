@@ -3,7 +3,7 @@
 import { api } from './api.js';
 import { ws } from './ws.js';
 import { formatBytes, showToast } from './utils.js';
-import { t as i18nT, tf as i18nTf } from './i18n.js';
+import { t as i18nT, tf as i18nTf, onLanguageChange } from './i18n.js';
 import { subscribe as subscribeMonitorStatus } from './monitor-status.js';
 import { openSheet, confirmSheet } from './sheet.js';
 
@@ -86,6 +86,10 @@ function _applyStatsToBar(stats) {
     }
     const g = $('status-groups');
     if (g && stats.totalGroups != null) g.textContent = stats.totalGroups;
+    const s = $('engine-space');
+    if (s && Number.isFinite(stats.remaining) && stats.remaining >= 0) {
+        paintSpace(s, stats.remaining, stats.remainingSource);
+    }
 }
 
 async function refreshStats() {
@@ -199,6 +203,11 @@ async function paintUpdateBadge() {
 let _updatePollHandle = null;
 let _booted = false;
 let spaceSequence = 0;
+function paintSpace(el, remaining, source) {
+    el.textContent = `${i18nT('header.space_remaining', 'Remaining')} ${formatBytes(remaining)}`;
+    el.title = source === 'limit' ? i18nT('header.space_limit', 'Remaining under configured limit') : i18nT('header.space_filesystem', 'Available on download volume');
+}
+
 async function refreshSpace() {
     const el = $('engine-space');
     if (!el) return;
@@ -209,8 +218,7 @@ async function refreshSpace() {
         const value = await response.json();
         if (sequence !== spaceSequence) return;
         if (!Number.isFinite(value?.remaining) || value.remaining < 0) throw new Error('invalid space');
-        el.textContent = `${i18nT('header.space_remaining', 'Remaining')} ${formatBytes(value.remaining)}`;
-        el.title = value.source === 'limit' ? i18nT('header.space_limit', 'Remaining under configured limit') : i18nT('header.space_filesystem', 'Available on download volume');
+        paintSpace(el, value.remaining, value.source);
     } catch {
         if (sequence === spaceSequence) {
             el.textContent = `${i18nT('header.space_remaining', 'Remaining')} --`;
@@ -225,8 +233,15 @@ export function initStatusBar() {
     if (_booted) return;
     _booted = true;
     refreshSpace();
-    setInterval(() => { if (!document.hidden) refreshSpace(); }, 15000);
+    // `stats_update` / `stats_push` now carry remaining + remainingSource
+    // (see _applyStatsToBar), so the bar only polls /api/space every 60 s
+    // as a fallback, plus on visibility/config changes.
+    setInterval(() => { if (!document.hidden) refreshSpace(); }, 60000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshSpace(); });
+    // Re-paint after a language switch: applyToDOM() rewrites the
+    // data-i18n span to the bare "Remaining" label, and only a fresh
+    // refreshSpace() re-appends the value + localized title.
+    onLanguageChange(() => refreshSpace());
     ws.on('config_updated', refreshSpace);
     ws.on('__ws_open', refreshSpace);
 

@@ -110,9 +110,22 @@ func (a *App) handleLogDownload(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(text))
 }
 
-func (a *App) handleLogRecent(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleLogRecent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	writeJSON(w, http.StatusOK, map[string]any{"bufferSize": 2000, "logs": []any{}, "total": 0})
+	limit := 200
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > logRingCapacity {
+		limit = logRingCapacity
+	}
+	logs := a.recentLogs(limit)
+	writeJSON(w, http.StatusOK, map[string]any{"bufferSize": logRingCapacity, "logs": logs, "total": len(logs)})
 }
 
 func (a *App) verifyAdminPassword(ctx context.Context, password string) error {

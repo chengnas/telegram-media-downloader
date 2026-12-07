@@ -8,6 +8,35 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+func TestFloodGatedAccountsCountsOpenGates(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	account := &floodGatedAccount{}
+	c := New(s.writer, s.reader, t.TempDir(), func(AccountConfig, *telegram.UpdateState, func(context.Context, tg.UpdatesClass) error, func(int64)) (Account, error) {
+		return account, nil
+	}, func(context.Context, string, *tg.Message, tg.UpdatesClass) (Target, bool, error) {
+		return Target{}, false, nil
+	}, Sink(func(context.Context, *Work, *tg.Message, telegram.MediaDownloader) error { return nil }), nil)
+	if got := c.FloodGatedAccounts(); got != 0 {
+		t.Fatalf("stopped engine gated accounts = %d", got)
+	}
+	if err := c.Start(ctx, ctx, []AccountConfig{{ID: "one"}}, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop(ctx)
+	if got := c.FloodGatedAccounts(); got != 0 {
+		t.Fatalf("open gate gated accounts = %d", got)
+	}
+	account.gated.Store(true)
+	if got := c.FloodGatedAccounts(); got != 1 {
+		t.Fatalf("gated account count = %d, want 1", got)
+	}
+	account.gated.Store(false)
+	if got := c.FloodGatedAccounts(); got != 0 {
+		t.Fatalf("cleared gate gated accounts = %d", got)
+	}
+}
+
 func TestGaugesReportRunAndQueue(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

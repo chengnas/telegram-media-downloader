@@ -31,7 +31,9 @@ RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked \
 FROM scratch AS binaries
 COPY --from=build /out/tgdl-server /tgdl-server
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+# Pinned to the bookworm-slim manifest digest above (tag checked 2026-12-07);
+# re-pin when the tag moves, don't let the base float silently.
 ARG GIT_SHA=dev
 ARG BUILT_AT=
 ENV PORT=3000 \
@@ -41,15 +43,19 @@ ENV PORT=3000 \
 # gosu drops from the root entrypoint to the app user, as in 2.x. The app user
 # keeps the 2.x name and uid (node, 1000) so existing ./data ownership,
 # `docker compose exec -u node` and GPU group alignment carry over.
+# Pinned to the bookworm versions in the Debian archive (checked 2026-12-07);
+# tini/gosu/ca-certificates/wget intentionally track bookworm security
+# updates — exact pins on them break multi-arch builds (per-arch binNMUs).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini gosu ffmpeg ca-certificates wget \
+    && apt-get install -y --no-install-recommends tini gosu ca-certificates wget \
+       ffmpeg=7:5.1.9-0+deb12u1 \
     # VA-API userland so FFMPEG_HWACCEL=vaapi works with /dev/dri, as in 2.x
     # (#32): iHD for Intel Broadwell and newer, i965 for older Intel iGPUs
     # (x86 only). vainfo lets operators check the driver with
     # `docker exec <container> vainfo`. Harmless without a GPU.
-    && apt-get install -y --no-install-recommends vainfo \
+    && apt-get install -y --no-install-recommends vainfo=2.12.0+ds1-1 \
     && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
-         apt-get install -y --no-install-recommends intel-media-va-driver i965-va-driver; \
+         apt-get install -y --no-install-recommends intel-media-va-driver=23.1.1+dfsg1-1 i965-va-driver=2.4.1+dfsg1-1; \
        fi \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 node \
@@ -66,6 +72,11 @@ VOLUME ["/app/data"]
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD /usr/bin/wget -qO- http://127.0.0.1:3000/health || exit 1
+# Backstop: running the image without the entrypoint (or with a custom
+# command) never runs the server as root. The supported Compose/Unraid
+# deployments start the entrypoint as root explicitly (user: "0:0") so it
+# can repair bind-mount ownership, then drop to `node` itself.
+USER node
 # The entrypoint runs as root to fix bind-mount ownership and GPU groups, then
 # execs the server as `node`.
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/scripts/docker-entrypoint.sh"]

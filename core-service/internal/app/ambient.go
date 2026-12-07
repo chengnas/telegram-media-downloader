@@ -16,10 +16,11 @@ func (a *App) startAmbient() {
 	a.clusterWake = make(chan struct{}, 1)
 	a.diskRotatorWake = make(chan struct{}, 1)
 	a.clusterSockets = &clusterSockets{app: a, sessions: make(map[*websocket.Conn]*clusterSocket)}
-	a.ambientWG.Add(11)
+	a.ambientWG.Add(13) // 11 upstream + daily snapshot + audit pruner
 	go func() { defer a.ambientWG.Done(); a.runMonitorWatchdog(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runPushes(a.ctx, 3*time.Second, a.pushMonitorStatus) }()
 	go func() { defer a.ambientWG.Done(); a.runPushes(a.ctx, 30*time.Second, a.pushStats) }()
+	go func() { defer a.ambientWG.Done(); a.runDailySnapshot(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runRescueSweeper(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runIntegritySweeper(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runDiskRotator(a.ctx) }()
@@ -33,6 +34,7 @@ func (a *App) startAmbient() {
 		}
 	}()
 	go func() { defer a.ambientWG.Done(); a.runProcessingHistoryPruner(a.ctx) }()
+	go func() { defer a.ambientWG.Done(); a.runAuditPruner(a.ctx) }()
 }
 
 func (a *App) runPushes(ctx context.Context, interval time.Duration, push func(context.Context) error) {
@@ -81,7 +83,14 @@ func (a *App) pushStats(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	a.hub.Broadcast(ws.Event{Type: "stats_push", Payload: map[string]any{"totalFiles": files, "totalSize": size, "diskUsage": size, "diskUsageFormatted": formatBytes(size)}})
+	payload := map[string]any{"totalFiles": files, "totalSize": size, "diskUsage": size, "diskUsageFormatted": formatBytes(size)}
+	// Best-effort, like stats_update: a failed free-space read must not
+	// drop the whole 30s push.
+	if info, err := a.remainingSpace(ctx); err == nil {
+		payload["remaining"] = info.Remaining
+		payload["remainingSource"] = info.Source
+	}
+	a.hub.Broadcast(ws.Event{Type: "stats_push", Payload: payload})
 	return nil
 }
 

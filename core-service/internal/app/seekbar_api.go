@@ -311,7 +311,11 @@ func (a *App) markSeekbar(ctx context.Context, id int64, reason string) {
 		m.SourceSize = &size.Int64
 	}
 	if upsertSeekbarRow(ctx, tx, id, "", "", m) == nil {
-		_ = tx.Commit()
+		if err := tx.Commit(); err != nil {
+			// The "cannot produce a sprite" marker is lost: the backlog
+			// scan keeps selecting this video until the commit succeeds.
+			a.logSeekbar("could not record seekbar failure for %d: %v", id, err)
+		}
 	}
 }
 
@@ -526,14 +530,18 @@ func (a *App) kvGetJSON(ctx context.Context, key string) any {
 
 func (a *App) kvSetJSON(ctx context.Context, key string, value any) {
 	if value == nil {
-		_, _ = a.db.Writer.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key)
+		if _, err := a.db.Writer.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key); err != nil {
+			a.logSeekbar("could not clear %s: %v", key, err)
+		}
 		return
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return
 	}
-	_, _ = a.db.Writer.ExecContext(ctx, `INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, string(raw), time.Now().UnixMilli())
+	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, string(raw), time.Now().UnixMilli()); err != nil {
+		a.logSeekbar("could not store %s: %v", key, err)
+	}
 }
 
 // runSeekbarBuild is the build-all job body. The pending marker lets a build
@@ -567,7 +575,9 @@ func (a *App) resumeSeekbarBuild() {
 		return
 	}
 	a.logSeekbar("resuming the interrupted seekbar build")
-	_, _ = a.startSeekbarJob(a.seekbar.build, a.runSeekbarBuild)
+	if _, err := a.startSeekbarJob(a.seekbar.build, a.runSeekbarBuild); err != nil {
+		a.logSeekbar("could not resume interrupted seekbar build: %v", err)
+	}
 }
 
 func (a *App) writeSeekbarStart(w http.ResponseWriter, body map[string]any, err error) {

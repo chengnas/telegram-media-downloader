@@ -17,6 +17,7 @@ import (
 
 func registerConfigWriteRoutes(mux *http.ServeMux, a *App) {
 	mux.Handle("GET /api/config", a.requireSession(http.HandlerFunc(a.handleAPIConfigGet)))
+	mux.Handle("GET /api/config/size-limit-exemptions", a.requireAdmin(http.HandlerFunc(a.handleSizeLimitExemptions)))
 	mux.Handle("GET /api/csp", a.requireAdmin(http.HandlerFunc(a.handleCSPMetadata)))
 	mux.Handle("GET /api/maintenance/config/raw", a.requireAdmin(http.HandlerFunc(a.handleAPIRawConfig)))
 	mux.Handle("POST /api/config", a.requireAdmin(http.HandlerFunc(a.handleAPIConfigSave)))
@@ -111,6 +112,17 @@ func (a *App) handleAPIConfigSave(w http.ResponseWriter, r *http.Request) {
 	if value, present := patch["pollingInterval"]; present && number(value, 0) < 1 {
 		writeJSONError(w, http.StatusBadRequest, "pollingInterval must be >= 1 (seconds)")
 		return
+	}
+	// An unparsable cap used to be saved as "no cap" (parseDiskSize
+	// returning 0) and silently disabled rotation. Reject it here so the
+	// operator sees the mistake instead of losing the limit.
+	if dm, ok := patch["diskManagement"].(map[string]any); ok {
+		if value, present := dm["maxTotalSize"]; present {
+			if _, err := parseDiskSizeErr(value); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "diskManagement.maxTotalSize: "+err.Error())
+				return
+			}
+		}
 	}
 	a.configMu.Lock()
 	defer a.configMu.Unlock()

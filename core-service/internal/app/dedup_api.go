@@ -43,20 +43,82 @@ func (a *App) handleDedupStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"totalFiles": total, "hashed": hashed, "missing": missing, "lastScan": last, "partialProgress": nil})
 }
 
+const (
+	dedupSetsDefaultLimit = 100
+	dedupSetsMaxLimit     = 500
+	dedupScanPageSize     = 500
+	dedupScanWriteBatch   = 200
+)
+
 func (a *App) handleDedupSets(w http.ResponseWriter, r *http.Request) {
-	sets, err := a.loadDedupSets(r.Context())
+	limit := queryInt(r, "limit", dedupSetsDefaultLimit)
+	if limit < 1 {
+		limit = dedupSetsDefaultLimit
+	}
+	if limit > dedupSetsMaxLimit {
+		limit = dedupSetsMaxLimit
+	}
+	offset := queryInt(r, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+	sets, total, err := a.loadDedupSets(r.Context(), limit, offset)
 	if err != nil {
 		writeJSONError(w, 500, "dedup query failed")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"duplicateSets": sets})
+	writeJSON(w, 200, map[string]any{"duplicateSets": sets, "total": total, "limit": limit, "offset": offset})
 }
 
-func (a *App) loadDedupSets(ctx context.Context) ([]map[string]any, error) {
-	rows, err := a.db.Reader.QueryContext(ctx, `SELECT file_hash, id, group_id, group_name, file_name, file_path, file_size, file_type, CAST(created_at AS TEXT) FROM downloads WHERE file_hash IS NOT NULL ORDER BY file_hash ASC, created_at ASC, id ASC`)
-	if err != nil {
-		return nil, err
+// duplicateHashes returns the hashes with more than one distinct file,
+// largest first, plus the total number of such hashes. The HAVING clause
+// keeps the grouping in SQLite instead of loading every hashed row.
+func (a *App) duplicateHashes(ctx context.Context, limit, offset int) ([]string, int, error) {
+	var total int
+	if err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT file_hash FROM downloads WHERE file_hash IS NOT NULL GROUP BY file_hash HAVING COUNT(DISTINCT file_path) > 1)`).Scan(&total); err != nil {
+		return nil, 0, err
 	}
+	rows, err := a.db.Reader.QueryContext(ctx, `SELECT file_hash FROM downloads WHERE file_hash IS NOT NULL GROUP BY file_hash HAVING COUNT(DISTINCT file_path) > 1 ORDER BY MAX(COALESCE(file_size, 0)) DESC, file_hash ASC LIMIT ? OFFSET ?`, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	hashes := make([]string, 0, limit)
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, 0, err
+		}
+		hashes = append(hashes, hash)
+	}
+	return hashes, total, rows.Err()
+}
+
+// dedupSummary counts duplicate sets, extra copies and reclaimable bytes
+// with aggregates instead of loading every hashed row.
+func (a *App) dedupSummary(ctx context.Context) (sets, extra int, reclaim int64, err error) {
+	err = a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(copies-1), 0), COALESCE(SUM((copies-1)*max_size), 0) FROM (SELECT COUNT(DISTINCT file_path) AS copies, MAX(COALESCE(file_size, 0)) AS max_size FROM downloads WHERE file_hash IS NOT NULL GROUP BY file_hash HAVING COUNT(DISTINCT file_path) > 1)`).Scan(&sets, &extra, &reclaim)
+	return sets, extra, reclaim, err
+}
+
+func (a *App) loadDedupSets(ctx context.Context, limit, offset int) ([]map[string]any, int, error) {
+	hashes, total, err := a.duplicateHashes(ctx, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(hashes) == 0 {
+		return []map[string]any{}, total, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")
+	args := make([]any, len(hashes))
+	for i, hash := range hashes {
+		args[i] = hash
+	}
+	rows, err := a.db.Reader.QueryContext(ctx, `SELECT file_hash, id, group_id, group_name, file_name, file_path, file_size, file_type, CAST(created_at AS TEXT) FROM downloads WHERE file_hash IN (`+marks+`) ORDER BY file_hash ASC, created_at ASC, id ASC`, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
 	type group struct {
 		hash  string
 		files []map[string]any
@@ -103,7 +165,7 @@ func (a *App) loadDedupSets(ctx context.Context) ([]map[string]any, error) {
 	for _, g := range list {
 		out = append(out, map[string]any{"hash": g.hash, "count": len(g.files), "fileSize": g.size, "files": g.files})
 	}
-	return out, nil
+	return out, total, rows.Err()
 }
 
 func (a *App) handleDedupStatus(w http.ResponseWriter, _ *http.Request) {
@@ -178,89 +240,141 @@ func (c contextReader) Read(p []byte) (int, error) {
 }
 
 func (a *App) runDedupScan(ctx context.Context, started time.Time, status map[string]any) {
-	rows, err := a.db.Reader.QueryContext(ctx, `SELECT id,file_path FROM downloads WHERE file_hash IS NULL AND file_path IS NOT NULL ORDER BY id ASC`)
-	if err != nil {
+	fail := func() {
 		a.dedupMu.Lock()
 		status["running"], status["stage"], status["error"] = false, "error", "dedup scan failed"
 		status["failures"] = 1
 		a.dedupMu.Unlock()
 		a.hub.Broadcast(ws.Event{Type: "dedup_done", Flat: true, Payload: map[string]any{"kind": "dedupScan", "error": "dedup scan failed"}})
+	}
+	var total int
+	if err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM downloads WHERE file_hash IS NULL AND file_path IS NOT NULL`).Scan(&total); err != nil {
+		fail()
 		return
 	}
 	type candidate struct {
 		id   int64
 		path string
 	}
-	candidates := []candidate{}
-	for rows.Next() {
-		var c candidate
-		if rows.Scan(&c.id, &c.path) == nil {
-			candidates = append(candidates, c)
-		}
+	type hashedRow struct {
+		id  int64
+		sum string
 	}
-	rows.Close()
-	a.hub.Broadcast(ws.Event{Type: "dedup_progress", Flat: true, Payload: map[string]any{"kind": "dedupScan", "processed": 0, "total": len(candidates)}})
+	a.hub.Broadcast(ws.Event{Type: "dedup_progress", Flat: true, Payload: map[string]any{"kind": "dedupScan", "processed": 0, "total": total}})
 	hashed, errored, processed := 0, 0, 0
-	for _, c := range candidates {
-		if ctx.Err() != nil {
+	// Hashes accumulate and flush in one transaction per batch instead of
+	// one UPDATE per file. A failed batch is counted as errored and stays
+	// unhashed, so the next scan retries it.
+	pending := make([]hashedRow, 0, dedupScanWriteBatch)
+	flush := func() (int, error) {
+		if len(pending) == 0 {
+			return 0, nil
+		}
+		batch := pending
+		pending = pending[:0]
+		tx, err := a.db.Writer.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return len(batch), err
+		}
+		defer tx.Rollback()
+		stmt, err := tx.Prepare(`UPDATE downloads SET file_hash=? WHERE id=?`)
+		if err != nil {
+			return len(batch), err
+		}
+		defer stmt.Close()
+		for _, h := range batch {
+			if _, err := stmt.Exec(h.sum, h.id); err != nil {
+				return len(batch), err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return len(batch), err
+		}
+		hashed += len(batch)
+		return len(batch), nil
+	}
+	lastID := int64(0)
+scan:
+	for ctx.Err() == nil {
+		rows, err := a.db.Reader.QueryContext(ctx, `SELECT id,file_path FROM downloads WHERE file_hash IS NULL AND file_path IS NOT NULL AND id > ? ORDER BY id ASC LIMIT ?`, lastID, dedupScanPageSize)
+		if err != nil {
+			flush()
+			fail()
+			return
+		}
+		page := make([]candidate, 0, dedupScanPageSize)
+		for rows.Next() {
+			var c candidate
+			if rows.Scan(&c.id, &c.path) == nil {
+				page = append(page, c)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			flush()
+			fail()
+			return
+		}
+		if len(page) == 0 {
 			break
 		}
-		processed++
-		if processed%200 == 0 {
-			a.hub.Broadcast(ws.Event{Type: "dedup_progress", Flat: true, Payload: map[string]any{"kind": "dedupScan", "processed": processed, "total": len(candidates)}})
-			a.dedupMu.Lock()
-			status["progress"] = map[string]any{"processed": processed, "total": len(candidates), "hashed": hashed, "errored": errored, "stage": "scanning"}
-			a.dedupMu.Unlock()
+		for _, c := range page {
+			lastID = c.id
+			if ctx.Err() != nil {
+				break scan
+			}
+			processed++
+			if processed%200 == 0 {
+				a.hub.Broadcast(ws.Event{Type: "dedup_progress", Flat: true, Payload: map[string]any{"kind": "dedupScan", "processed": processed, "total": total}})
+				a.dedupMu.Lock()
+				status["progress"] = map[string]any{"processed": processed, "total": total, "hashed": hashed, "errored": errored, "stage": "scanning"}
+				a.dedupMu.Unlock()
+			}
+			f, e := os.Open(filepath.Join(a.downloadsDir, filepath.FromSlash(c.path)))
+			if e != nil {
+				errored++
+				continue
+			}
+			h := sha256.New()
+			_, e = io.Copy(h, contextReader{ctx, f})
+			f.Close()
+			if e != nil {
+				errored++
+				continue
+			}
+			pending = append(pending, hashedRow{c.id, hex.EncodeToString(h.Sum(nil))})
+			if len(pending) >= dedupScanWriteBatch {
+				if n, err := flush(); err != nil {
+					errored += n
+				}
+			}
 		}
-		f, e := os.Open(filepath.Join(a.downloadsDir, filepath.FromSlash(c.path)))
-		if e != nil {
-			errored++
-			continue
-		}
-		h := sha256.New()
-		_, e = io.Copy(h, contextReader{ctx, f})
-		f.Close()
-		if e != nil {
-			errored++
-			continue
-		}
-		_, e = a.db.Writer.ExecContext(ctx, "UPDATE downloads SET file_hash=? WHERE id=?", hex.EncodeToString(h.Sum(nil)), c.id)
-		if e == nil {
-			hashed++
-		} else {
-			errored++
-		}
+	}
+	if n, err := flush(); err != nil {
+		errored += n
 	}
 	aborted := ctx.Err() != nil
-	sets, _ := a.loadDedupSets(context.WithoutCancel(ctx))
-	extra := 0
-	reclaim := int64(0)
-	for _, s := range sets {
-		count, _ := s["count"].(int)
-		extra += count - 1
-		if n, ok := s["fileSize"].(int64); ok {
-			reclaim += n * int64(count-1)
-		}
-	}
+	sets, _, _ := a.loadDedupSets(context.WithoutCancel(ctx), dedupSetsDefaultLimit, 0)
+	setCount, extra, reclaim, _ := a.dedupSummary(context.WithoutCancel(ctx))
 	finished := time.Now()
-	result := map[string]any{"aborted": aborted, "errored": errored, "hashed": hashed, "scanned": processed, "duplicateSets": sets}
+	result := map[string]any{"aborted": aborted, "errored": errored, "hashed": hashed, "scanned": processed, "duplicateSets": sets, "duplicateSetCount": setCount}
 	a.dedupMu.Lock()
-	a.dedupLastScan = map[string]any{"duplicateSets": len(sets), "extraCopies": extra, "finishedAt": finished.UnixMilli(), "hashed": hashed, "reclaimableBytes": reclaim, "scanned": len(candidates)}
+	a.dedupLastScan = map[string]any{"duplicateSets": setCount, "extraCopies": extra, "finishedAt": finished.UnixMilli(), "hashed": hashed, "reclaimableBytes": reclaim, "scanned": total}
 	status["running"] = false
 	status["stage"] = "done"
 	status["finishedAt"] = finished.UnixMilli()
 	status["durationMs"] = finished.Sub(started).Milliseconds()
 	status["successes"] = 1
-	status["total"] = len(candidates)
-	status["processed"] = len(candidates)
+	status["total"] = total
+	status["processed"] = processed
 	status["hashed"] = hashed
 	status["errored"] = errored
 	status["duplicatesFound"] = extra
-	status["progress"] = map[string]any{"duplicatesFound": extra, "errored": errored, "hashed": hashed, "processed": len(candidates), "stage": "done", "total": len(candidates)}
+	status["progress"] = map[string]any{"duplicatesFound": extra, "errored": errored, "hashed": hashed, "processed": processed, "stage": "done", "total": total}
 	status["result"] = result
 	a.dedupScanStatus = status
 	a.dedupMu.Unlock()
-	a.hub.Broadcast(ws.Event{Type: "dedup_done", Flat: true, Payload: map[string]any{"kind": "dedupScan", "durationMs": finished.Sub(started).Milliseconds(), "aborted": aborted, "errored": errored, "hashed": hashed, "scanned": len(candidates)}})
+	a.hub.Broadcast(ws.Event{Type: "dedup_done", Flat: true, Payload: map[string]any{"kind": "dedupScan", "durationMs": finished.Sub(started).Milliseconds(), "aborted": aborted, "errored": errored, "hashed": hashed, "scanned": processed}})
 }
 
 func (a *App) handleDedupDelete(w http.ResponseWriter, r *http.Request) {

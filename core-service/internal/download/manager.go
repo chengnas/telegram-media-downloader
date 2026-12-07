@@ -21,6 +21,24 @@ type Client interface {
 	Download(context.Context, telegram.MediaIdentity, io.Writer) error
 }
 
+// OffsetClient is optionally implemented by a Client that can resume a
+// transfer from a byte offset (Telegram's upload.getFile takes an offset).
+// DownloadFrom must write exactly the bytes from offset to the end of the
+// file, in order, and nothing before them.
+type OffsetClient interface {
+	DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error
+}
+
+// PrefixHasher is optionally implemented alongside OffsetClient by a Client
+// wrapper that hashes the streamed bytes (library.hashClient): it hashes
+// bytes already present in a retained .part file, so a resumed transfer
+// still records the hash of the whole file. The digest must be fresh for
+// the resumed attempt — the library creates a new digest (and Manager) per
+// ingest, so the prefix is hashed exactly once.
+type PrefixHasher interface {
+	HashPrefix(r io.Reader) error
+}
+
 type Manager struct {
 	Client Client
 	Index  *telegram.DedupIndex
@@ -144,14 +162,70 @@ func (m *Manager) transfer(ctx context.Context, identity telegram.MediaIdentity,
 		return err
 	}
 	tmpName := partName(finalName)
-	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// Keep a previous attempt's .part file instead of deleting it: opening
+	// the file without O_EXCL lets the next attempt resume from the bytes
+	// already on disk instead of re-downloading the whole file. Destinations
+	// are derived from the media identity in every caller, so a .part at
+	// this path always belongs to this transfer.
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("create partial file: %w", err)
 	}
-	defer func() { tmp.Close(); root.Remove(tmpName) }()
-	writer := &mediaWriter{ctx: ctx, dst: tmp, remaining: identity.Size}
-	if err := m.Client.Download(ctx, identity, writer); err != nil {
-		return fmt.Errorf("download Telegram media: %w", err)
+	defer tmp.Close()
+	var offset int64
+	if info, err := tmp.Stat(); err == nil {
+		offset = info.Size()
+	}
+	// Resume only when the retained prefix is shorter than the declared
+	// size and the client can fetch from an offset. Otherwise start from a
+	// known state — except when the prefix already holds the whole file,
+	// in which case the network is skipped entirely below.
+	resume := false
+	if offset > 0 && offset < identity.Size {
+		if _, ok := m.Client.(OffsetClient); ok {
+			resume = true
+		}
+	}
+	if resume {
+		// The hash wrapper must see the retained prefix, or the recorded
+		// digest would only cover the resumed suffix.
+		if hasher, ok := m.Client.(PrefixHasher); ok {
+			prefix, err := root.Open(tmpName)
+			if err != nil {
+				return fmt.Errorf("open partial file for resume: %w", err)
+			}
+			hashErr := hasher.HashPrefix(prefix)
+			if closeErr := prefix.Close(); hashErr == nil {
+				hashErr = closeErr
+			}
+			if hashErr != nil {
+				return fmt.Errorf("hash retained partial file: %w", hashErr)
+			}
+		}
+		if _, err := tmp.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("seek partial file: %w", err)
+		}
+	} else if offset != identity.Size {
+		if err := tmp.Truncate(0); err != nil {
+			return fmt.Errorf("reset partial file: %w", err)
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("seek partial file: %w", err)
+		}
+		offset = 0
+	}
+	writer := &mediaWriter{ctx: ctx, dst: tmp, remaining: identity.Size - offset}
+	if offset < identity.Size {
+		if resume {
+			err = m.Client.(OffsetClient).DownloadFrom(ctx, identity, offset, writer)
+		} else {
+			err = m.Client.Download(ctx, identity, writer)
+		}
+		if err != nil {
+			// The .part file is deliberately kept: the next attempt
+			// resumes from the bytes written so far.
+			return fmt.Errorf("download Telegram media: %w", err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -198,6 +272,10 @@ func (m *Manager) transfer(ctx context.Context, identity telegram.MediaIdentity,
 	defer dir.Close()
 	if err := publishExclusiveAt(dir, tmpName, finalName); err != nil {
 		if errors.Is(err, os.ErrExist) {
+			// The final file already exists: the retained .part is
+			// redundant, so it goes instead of lingering for a retry
+			// that would only hit the same conflict.
+			_ = root.Remove(tmpName)
 			return fmt.Errorf("final file already exists: %w", ErrDuplicate)
 		}
 		return fmt.Errorf("publish media file: %w", err)

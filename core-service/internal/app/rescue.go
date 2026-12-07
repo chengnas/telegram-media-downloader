@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
@@ -52,16 +53,40 @@ func (a *App) sweepRescue(ctx context.Context, now time.Time) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Derived invalidation stays per row (it touches several tables per
+	// download), but the row deletes and cleanup-outbox inserts are single
+	// batched statements, so a 500-row sweep does not hold the single
+	// writer through 1000 round trips.
+	var deleteIDs []int64
+	var cleanupPaths []string
 	for _, row := range selected {
 		if err = a.library.InvalidateDerived(ctx, tx, row.id); err != nil {
 			return 0, err
 		}
 		if row.path.Valid && row.path.String != "" {
-			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tgdl_file_cleanup(path) VALUES(?)`, row.path.String); err != nil {
-				return 0, err
-			}
+			cleanupPaths = append(cleanupPaths, row.path.String)
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM downloads WHERE id=?`, row.id); err != nil {
+		deleteIDs = append(deleteIDs, row.id)
+	}
+	if len(cleanupPaths) > 0 {
+		placeholders := make([]string, len(cleanupPaths))
+		args := make([]any, len(cleanupPaths))
+		for i, path := range cleanupPaths {
+			placeholders[i] = "(?)"
+			args[i] = path
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tgdl_file_cleanup(path) VALUES `+strings.Join(placeholders, ","), args...); err != nil {
+			return 0, err
+		}
+	}
+	if len(deleteIDs) > 0 {
+		placeholders := make([]string, len(deleteIDs))
+		args := make([]any, len(deleteIDs))
+		for i, id := range deleteIDs {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
 			return 0, err
 		}
 	}
@@ -72,6 +97,9 @@ func (a *App) sweepRescue(ctx context.Context, now time.Time) (int, error) {
 	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
+	}
+	if len(selected) > 0 {
+		a.invalidateCatalogBytes()
 	}
 	cleanupErr := errors.Join(a.drainFileCleanup(ctx), a.library.CleanDerived(ctx))
 	events := make([]ws.Event, 0, len(selected)+1)

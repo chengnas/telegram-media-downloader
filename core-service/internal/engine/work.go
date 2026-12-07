@@ -107,7 +107,7 @@ func enqueueWork(ctx context.Context, db queueWriter, accountID string, target T
  THEN MAX(tgdl_work.source_pts,excluded.source_pts) ELSE excluded.source_pts END,identity=excluded.identity,
  media_type=excluded.media_type,file_name=excluded.file_name,file_size=excluded.file_size,body=excluded.body,
  ttl_seconds=MAX(tgdl_work.ttl_seconds,excluded.ttl_seconds),
- generation=tgdl_work.generation+1,attempts=0,retry_at=0,error=NULL,refresh_required=0,updated_at=excluded.updated_at,
+ generation=tgdl_work.generation+1,attempts=0,retry_at=0,flood_wait_ms=0,error=NULL,refresh_required=0,updated_at=excluded.updated_at,
  origin=CASE WHEN excluded.origin='url' THEN 'url' WHEN tgdl_work.origin<>'live' THEN tgdl_work.origin ELSE excluded.origin END,
  status=CASE WHEN tgdl_work.status='processing' THEN 'processing' ELSE 'pending' END
  WHERE excluded.version>tgdl_work.version OR (excluded.version=tgdl_work.version AND excluded.identity<>tgdl_work.identity
@@ -161,6 +161,19 @@ func (s *WorkStore) Claim(ctx context.Context, accounts []string, now time.Time,
 		return nil, err
 	}
 	return w, nil
+}
+
+// AddFloodWait records another FloodWait against the item's cumulative
+// budget and returns the new total. The budget survives restarts because
+// it lives in the row; a manual retry (RetryJob/RetryAll) or a re-queue
+// resets it, so a retried item gets a fresh budget.
+func (s *WorkStore) AddFloodWait(ctx context.Context, id, generation int64, wait time.Duration) (time.Duration, error) {
+	var total int64
+	err := s.writer.QueryRowContext(ctx, `UPDATE tgdl_work SET flood_wait_ms=flood_wait_ms+? WHERE id=? AND status='processing' AND claim_generation=? RETURNING flood_wait_ms`, wait.Milliseconds(), id, generation).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(total) * time.Millisecond, nil
 }
 
 // Finish cannot acknowledge an edit that arrived during an older claim. A
@@ -321,7 +334,7 @@ func (s *WorkStore) CancelJob(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *WorkStore) RetryJob(ctx context.Context, key string) (bool, error) {
-	result, err := s.writer.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,error=NULL,updated_at=? WHERE group_id||'_'||message_id=? AND status='failed' AND length(body)>0`, time.Now().UnixMilli(), key)
+	result, err := s.writer.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,flood_wait_ms=0,error=NULL,updated_at=? WHERE group_id||'_'||message_id=? AND status='failed' AND length(body)>0`, time.Now().UnixMilli(), key)
 	if err != nil {
 		return false, err
 	}
@@ -330,7 +343,7 @@ func (s *WorkStore) RetryJob(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *WorkStore) RetryAll(ctx context.Context) (int, error) {
-	result, err := s.writer.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,error=NULL,updated_at=? WHERE status='failed' AND length(body)>0`, time.Now().UnixMilli())
+	result, err := s.writer.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,flood_wait_ms=0,error=NULL,updated_at=? WHERE status='failed' AND length(body)>0`, time.Now().UnixMilli())
 	if err != nil {
 		return 0, err
 	}
@@ -345,6 +358,112 @@ func (s *WorkStore) DismissJob(ctx context.Context, key string) (bool, error) {
 	}
 	n, err := result.RowsAffected()
 	return n > 0, err
+}
+
+// batchQueueAction is the one-key method's SET clause and status predicate
+// for a batch action, so the batch and single-job paths cannot drift apart.
+func batchQueueAction(action string) (set, predicate string, isDelete bool, ok bool) {
+	switch action {
+	case "pause":
+		return `paused=1,updated_at=?`, `status IN ('pending','processing')`, false, true
+	case "resume":
+		return `paused=0,updated_at=?`, `paused<>0 AND status IN ('pending','processing')`, false, true
+	case "cancel":
+		return `status='skipped',paused=0,claim_generation=NULL,body=X'',error='cancelled by queue action',updated_at=?`, `status IN ('pending','processing')`, false, true
+	case "retry":
+		return `status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,error=NULL,updated_at=?`, `status='failed' AND length(body)>0`, false, true
+	case "dismiss":
+		return ``, `status IN ('completed','failed','skipped')`, true, true
+	}
+	return ``, ``, false, false
+}
+
+// BatchJobs applies one queue action to many keys in a single transaction:
+// one SELECT to learn which keys the action actually applies to, then one
+// UPDATE (or DELETE for dismiss). The SELECT and the write run in one
+// transaction, so the reported keys are exactly the rows the write
+// changed. Unknown actions and empty key lists are a no-op.
+func (s *WorkStore) BatchJobs(ctx context.Context, action string, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	set, predicate, isDelete, ok := batchQueueAction(action)
+	if !ok {
+		return nil, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+	keyArgs := make([]any, len(keys))
+	for i, key := range keys {
+		keyArgs[i] = key
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT group_id||'_'||message_id FROM tgdl_work WHERE group_id||'_'||message_id IN (`+marks+`) AND `+predicate, keyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]string, 0, len(keys))
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		matched = append(matched, key)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, tx.Commit()
+	}
+	now := time.Now().UnixMilli()
+	if isDelete {
+		_, err = tx.ExecContext(ctx, `DELETE FROM tgdl_work WHERE group_id||'_'||message_id IN (`+marks+`) AND `+predicate, keyArgs...)
+	} else {
+		args := append([]any{now}, keyArgs...)
+		_, err = tx.ExecContext(ctx, `UPDATE tgdl_work SET `+set+` WHERE group_id||'_'||message_id IN (`+marks+`) AND `+predicate, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return matched, nil
+}
+
+// CancelledJobIDs returns the row ids of the given keys, so a batch cancel
+// can stop the in-flight transport of a processing row the same way
+// CancelJob does. Rows are looked up after the cancel UPDATE, while their
+// keys are still intact.
+func (s *WorkStore) CancelledJobIDs(ctx context.Context, keys []string) ([]int64, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = key
+	}
+	rows, err := s.reader.QueryContext(ctx, `SELECT id FROM tgdl_work WHERE group_id||'_'||message_id IN (`+marks+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *WorkStore) ClearFinished(ctx context.Context) error {

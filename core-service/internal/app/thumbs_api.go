@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,14 +60,24 @@ type thumbRow struct {
 	type_ string
 }
 
-func (a *App) thumbRows(ctx context.Context, kind string) ([]thumbRow, error) {
+// thumbRowsPage returns one keyset page of thumbnail candidates, newest
+// first. afterID is the exclusive upper bound (0 for the first page).
+// The old thumbRows loaded the whole catalog to find one row.
+func (a *App) thumbRowsPage(ctx context.Context, kind string, afterID int64, limit int) ([]thumbRow, error) {
 	types, _ := thumbKindTypes(kind)
 	placeholders := make([]string, len(types))
 	args := make([]any, len(types))
 	for i, typ := range types {
 		placeholders[i], args[i] = "?", typ
 	}
-	rows, err := a.db.Reader.QueryContext(ctx, `SELECT id,file_path,file_type FROM downloads WHERE file_path IS NOT NULL AND file_type IN (`+strings.Join(placeholders, ",")+`) ORDER BY id DESC`, args...)
+	query := `SELECT id,file_path,file_type FROM downloads WHERE file_path IS NOT NULL AND file_type IN (` + strings.Join(placeholders, ",") + `)`
+	if afterID > 0 {
+		query += ` AND id < ?`
+		args = append(args, afterID)
+	}
+	query += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, max(1, limit))
+	rows, err := a.db.Reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +91,32 @@ func (a *App) thumbRows(ctx context.Context, kind string) ([]thumbRow, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// thumbRowByID fetches the single row a rebuild-one needs instead of
+// loading the whole catalog and scanning it in memory.
+func (a *App) thumbRowByID(ctx context.Context, id int64) (thumbRow, bool, error) {
+	var row thumbRow
+	err := a.db.Reader.QueryRowContext(ctx, `SELECT id,file_path,file_type FROM downloads WHERE id=? AND file_path IS NOT NULL`, id).Scan(&row.id, &row.path, &row.type_)
+	if errors.Is(err, sql.ErrNoRows) {
+		return row, false, nil
+	}
+	if err != nil {
+		return row, false, err
+	}
+	return row, true, nil
+}
+
+func (a *App) countThumbRows(ctx context.Context, kind string) (int, error) {
+	types, _ := thumbKindTypes(kind)
+	placeholders := make([]string, len(types))
+	args := make([]any, len(types))
+	for i, typ := range types {
+		placeholders[i], args[i] = "?", typ
+	}
+	var total int
+	err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM downloads WHERE file_path IS NOT NULL AND file_type IN (`+strings.Join(placeholders, ",")+`)`, args...).Scan(&total)
+	return total, err
 }
 
 func thumbCachePath(root string, id int64) string {
@@ -171,16 +209,16 @@ func (a *App) runThumbBuild(ctx context.Context, kind string) {
 		a.finishThumbBuild(started, status, kind, previousSuccesses, 0, 0, 0, 0, err)
 		return
 	}
-	rows, err := a.thumbRows(ctx, kind)
+	total, err := a.countThumbRows(ctx, kind)
 	if err != nil {
 		a.finishThumbBuild(started, status, kind, previousSuccesses, 0, 0, 0, 0, err)
 		return
 	}
 	a.thumbMu.Lock()
-	status["total"] = len(rows)
+	status["total"] = total
 	a.thumbBuildStatus = cloneConfigValue(status).(map[string]any)
 	a.thumbMu.Unlock()
-	a.hub.Broadcast(ws.Event{Type: "thumbs_progress", Flat: true, Payload: map[string]any{"kind": kind, "processed": 0, "total": len(rows), "built": 0, "skipped": 0, "errored": 0, "stage": "building"}})
+	a.hub.Broadcast(ws.Event{Type: "thumbs_progress", Flat: true, Payload: map[string]any{"kind": kind, "processed": 0, "total": total, "built": 0, "skipped": 0, "errored": 0, "stage": "building"}})
 	roots, _ := hash.NewRoots([]string{a.downloadsDir, filepath.Join(a.dataDir, "thumbs")})
 	handlers := map[string]*thumbs.Handler{
 		"image": {Roots: roots, Kind: "image"},
@@ -189,50 +227,66 @@ func (a *App) runThumbBuild(ctx context.Context, kind string) {
 	}
 	hw := a.thumbHWAccel(ctx)
 	built, skipped, errored, processed := 0, 0, 0, 0
-	for _, row := range rows {
-		if ctx.Err() != nil {
+	progress := func() {
+		a.hub.Broadcast(ws.Event{Type: "thumbs_progress", Flat: true, Payload: map[string]any{"kind": kind, "processed": processed, "total": total, "built": built, "skipped": skipped, "errored": errored, "stage": "building"}})
+	}
+	afterID := int64(0)
+	for ctx.Err() == nil {
+		rows, err := a.thumbRowsPage(ctx, kind, afterID, 500)
+		if err != nil {
+			a.finishThumbBuild(started, status, kind, previousSuccesses, processed, built, skipped, errored, err)
+			return
+		}
+		if len(rows) == 0 {
 			break
 		}
-		processed++
-		cache := thumbCachePath(filepath.Join(a.dataDir, "thumbs"), row.id)
-		if st, err := os.Stat(cache); err == nil && st.Size() > 0 {
-			skipped++
-			continue
-		}
-		kindName := "image"
-		if row.type_ == "video" {
-			kindName = "video"
-		} else if row.type_ == "audio" {
-			kindName = "audio"
-		}
-		if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
-			errored++
-			continue
-		}
-		tmp := cache + ".tmp-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		body, _ := json.Marshal(map[string]any{"path": filepath.Join(a.downloadsDir, filepath.FromSlash(row.path)), "output": tmp, "width": thumbWidth, "hwaccel": hw})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/thumb/"+kindName, bytes.NewReader(body))
-		rec := &responseCapture{header: make(http.Header), body: bytes.NewBuffer(nil), status: http.StatusOK}
-		handlers[kindName].ServeHTTP(rec, req)
-		var result map[string]any
-		_ = json.Unmarshal(rec.body.Bytes(), &result)
-		if rec.status == http.StatusOK && result["status"] == "ok" {
-			if err := os.Rename(tmp, cache); err != nil {
-				errored++
-			} else {
-				built++
+		afterID = rows[len(rows)-1].id
+		for _, row := range rows {
+			if ctx.Err() != nil {
+				break
 			}
-		} else {
-			_ = os.Remove(tmp)
-			if rec.status == http.StatusUnprocessableEntity || result["code"] == "EFFMPEG" {
-				errored++
-			} else {
+			processed++
+			cache := thumbCachePath(filepath.Join(a.dataDir, "thumbs"), row.id)
+			if st, err := os.Stat(cache); err == nil && st.Size() > 0 {
 				skipped++
+				continue
+			}
+			kindName := "image"
+			if row.type_ == "video" {
+				kindName = "video"
+			} else if row.type_ == "audio" {
+				kindName = "audio"
+			}
+			if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+				errored++
+				continue
+			}
+			tmp := cache + ".tmp-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			body, _ := json.Marshal(map[string]any{"path": filepath.Join(a.downloadsDir, filepath.FromSlash(row.path)), "output": tmp, "width": thumbWidth, "hwaccel": hw})
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/thumb/"+kindName, bytes.NewReader(body))
+			rec := &responseCapture{header: make(http.Header), body: bytes.NewBuffer(nil), status: http.StatusOK}
+			handlers[kindName].ServeHTTP(rec, req)
+			var result map[string]any
+			_ = json.Unmarshal(rec.body.Bytes(), &result)
+			if rec.status == http.StatusOK && result["status"] == "ok" {
+				if err := os.Rename(tmp, cache); err != nil {
+					errored++
+				} else {
+					built++
+				}
+			} else {
+				_ = os.Remove(tmp)
+				if rec.status == http.StatusUnprocessableEntity || result["code"] == "EFFMPEG" {
+					errored++
+				} else {
+					skipped++
+				}
+			}
+			if processed%10 == 0 {
+				progress()
 			}
 		}
-		if processed == len(rows) || processed%10 == 0 {
-			a.hub.Broadcast(ws.Event{Type: "thumbs_progress", Flat: true, Payload: map[string]any{"kind": kind, "processed": processed, "total": len(rows), "built": built, "skipped": skipped, "errored": errored, "stage": "building"}})
-		}
+		progress()
 	}
 	a.finishThumbBuild(started, status, kind, previousSuccesses, processed, built, skipped, errored, ctx.Err())
 }
@@ -320,10 +374,18 @@ func (a *App) runThumbRebuild(kind string, status map[string]any, previousSucces
 				}
 			}
 		}
-	} else if rows, err := a.thumbRows(context.Background(), kind); err == nil {
-		for _, row := range rows {
-			if os.Remove(thumbCachePath(root, row.id)) == nil {
-				removed++
+	} else {
+		afterID := int64(0)
+		for {
+			rows, err := a.thumbRowsPage(context.Background(), kind, afterID, 500)
+			if err != nil || len(rows) == 0 {
+				break
+			}
+			afterID = rows[len(rows)-1].id
+			for _, row := range rows {
+				if os.Remove(thumbCachePath(root, row.id)) == nil {
+					removed++
+				}
 			}
 		}
 	}
@@ -354,15 +416,10 @@ func (a *App) handleThumbRebuildOne(w http.ResponseWriter, r *http.Request) {
 	if os.Remove(thumbCachePath(filepath.Join(a.dataDir, "thumbs"), id)) == nil {
 		removed = 1
 	}
-	rows, _ := a.thumbRows(context.Background(), "all")
-	for _, row := range rows {
-		if row.id != id {
-			continue
-		}
+	if row, found, _ := a.thumbRowByID(context.Background(), id); found {
 		// Warm the default width synchronously, matching the old endpoint's
 		// response: cached is true only when the source can be rendered.
 		a.buildOneThumb(r.Context(), row)
-		break
 	}
 	_, _ = a.db.Reader.ExecContext(r.Context(), "SELECT 1")
 	_, statErr := os.Stat(thumbCachePath(filepath.Join(a.dataDir, "thumbs"), id))

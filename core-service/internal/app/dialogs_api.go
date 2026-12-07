@@ -207,6 +207,11 @@ func (a *App) browseDialogs(ctx context.Context) ([]engine.Dialog, bool, error) 
 			return nil, false, result.Err
 		}
 		listing := result.Val.(dialogListing)
+		if user.Role == "admin" {
+			// A guest must never trigger a config write; an admin
+			// listing moves size exemptions along observed migrations.
+			a.remapMigratedSizeExemptions(ctx, listing.dialogs)
+		}
 		return listing.dialogs, listing.incomplete, nil
 	}
 }

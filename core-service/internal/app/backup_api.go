@@ -40,6 +40,33 @@ func registerBackupRoutes(mux *http.ServeMux, a *App) {
 		}
 		writeJSON(w, 200, map[string]any{"success": true, "destinations": ds})
 	})))
+	// Aggregated overview: destinations + per-destination status in one
+	// round trip. The backup page used to fan out one
+	// /destinations/{id}/status request per destination (N+1) on every
+	// load and every WS event; a single failing destination must not
+	// fail the whole response, so its status entry carries the error.
+	mux.Handle("GET /api/backup/destinations/overview", a.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		ds, err := a.backups.List(ctx)
+		if err != nil {
+			writeJSONError(w, 500, err.Error())
+			return
+		}
+		statuses := map[string]any{}
+		for _, d := range ds {
+			id, _ := d["id"].(int64)
+			if id == 0 {
+				continue
+			}
+			st, err := a.backups.Status(ctx, id)
+			if err != nil {
+				statuses[strconv.FormatInt(id, 10)] = map[string]any{"error": err.Error()}
+				continue
+			}
+			statuses[strconv.FormatInt(id, 10)] = st
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "destinations": ds, "statuses": statuses})
+	})))
 	mux.Handle("POST /api/backup/destinations", a.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input map[string]any
 		if decodeBody(w, r, &input) != nil {

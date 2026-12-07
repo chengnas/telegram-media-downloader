@@ -134,27 +134,35 @@ func (a *App) finishProcessingForward(ctx context.Context, id int64, status stri
 	if id == 0 {
 		return
 	}
-	_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status=?,local_delete_status=CASE WHEN ?<>'forwarded' AND local_delete_status='pending' THEN 'not_performed' ELSE local_delete_status END,completed_at=? WHERE id=?`, status, status, time.Now().UnixMilli(), id)
+	if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status=?,local_delete_status=CASE WHEN ?<>'forwarded' AND local_delete_status='pending' THEN 'not_performed' ELSE local_delete_status END,completed_at=? WHERE id=?`, status, status, time.Now().UnixMilli(), id); err != nil {
+		a.logf("processing forward finish failed (history %d): %v", id, err)
+	}
 	a.notifyProcessingHistory()
 }
 
 func (a *App) failProcessingForward(ctx context.Context, id int64, cause error) {
 	if id != 0 {
-		_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='failed',forward_reason=?,completed_at=? WHERE id=?`, cause.Error(), time.Now().UnixMilli(), id)
+		if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='failed',forward_reason=?,completed_at=? WHERE id=?`, cause.Error(), time.Now().UnixMilli(), id); err != nil {
+			a.logf("processing forward failure mark failed (history %d): %v", id, err)
+		}
 		a.notifyProcessingHistory()
 	}
 }
 
 func (a *App) markProcessingDeleted(ctx context.Context, id int64) {
 	if id != 0 {
-		_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET local_deleted=1,local_delete_status='deleted',local_delete_reason='' WHERE id=?`, id)
+		if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET local_deleted=1,local_delete_status='deleted',local_delete_reason='' WHERE id=?`, id); err != nil {
+			a.logf("processing delete mark failed (history %d): %v", id, err)
+		}
 		a.notifyProcessingHistory()
 	}
 }
 
 func (a *App) setProcessingDeleteStatus(ctx context.Context, id int64, status, reason string) {
 	if id != 0 {
-		_, _ = a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET local_delete_status=?,local_delete_reason=? WHERE id=?`, status, reason, id)
+		if _, err := a.db.Writer.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET local_delete_status=?,local_delete_reason=? WHERE id=?`, status, reason, id); err != nil {
+			a.logf("processing delete status update failed (history %d): %v", id, err)
+		}
 		a.notifyProcessingHistory()
 	}
 }

@@ -242,8 +242,10 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 			}
 		}
 		now := time.Now().UnixMilli()
-		_, _ = a.db.Writer.ExecContext(context.WithoutCancel(ctx), `INSERT INTO update_history(from_version,started_at,finished_at,status,error_code,error_msg,backup_path,backup_bytes)
-			VALUES(?,?,?,'failed',?,?,?,?)`, from, now, now, code, msg, backupPath, backupBytes)
+		if _, err := a.db.Writer.ExecContext(context.WithoutCancel(ctx), `INSERT INTO update_history(from_version,started_at,finished_at,status,error_code,error_msg,backup_path,backup_bytes)
+			VALUES(?,?,?,'failed',?,?,?,?)`, from, now, now, code, msg, backupPath, backupBytes); err != nil {
+			a.logf("update history record failed (%s): %v", code, err)
+		}
 		return nil, err
 	}
 	status := a.autoUpdateStatus()
@@ -270,12 +272,16 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 		return fail(&updateError{code: "BACKUP_VERIFY_FAILED", msg: "Pre-update snapshot verification failed: " + err.Error() + ". The bad snapshot has been deleted; please retry once you've inspected disk health."})
 	}
 	// Record and announce before watchtower stops this container.
-	_, _ = a.db.Writer.ExecContext(ctx, `INSERT INTO update_history(from_version,started_at,status,backup_path,backup_bytes) VALUES(?,?,'triggered',?,?)`,
-		from, time.Now().UnixMilli(), backup["path"], backup["sizeBytes"])
+	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO update_history(from_version,started_at,status,backup_path,backup_bytes) VALUES(?,?,'triggered',?,?)`,
+		from, time.Now().UnixMilli(), backup["path"], backup["sizeBytes"]); err != nil {
+		a.logf("update history trigger record failed: %v", err)
+	}
 	a.hub.Broadcast(ws.Event{Type: "update_started", Flat: true, Payload: map[string]any{"backup": backup}})
 	if err := triggerWatchtower(ctx, endpoint, token); err != nil {
-		_, _ = a.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE update_history SET status='failed', finished_at=?, error_code='TRIGGER_FAILED', error_msg=?
-			WHERE id=(SELECT max(id) FROM update_history WHERE status='triggered')`, time.Now().UnixMilli(), "Watchtower trigger failed: "+err.Error())
+		if _, err := a.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE update_history SET status='failed', finished_at=?, error_code='TRIGGER_FAILED', error_msg=?
+			WHERE id=(SELECT max(id) FROM update_history WHERE status='triggered')`, time.Now().UnixMilli(), "Watchtower trigger failed: "+err.Error()); err != nil {
+			a.logf("update history trigger failure record failed: %v", err)
+		}
 		return nil, &updateError{code: "TRIGGER_FAILED", msg: "Watchtower trigger failed: " + err.Error(), backup: backup}
 	}
 	return map[string]any{"backup": backup}, nil

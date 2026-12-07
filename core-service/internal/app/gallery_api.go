@@ -14,7 +14,7 @@ import (
 )
 
 func (a *App) handleAPIDownloadsAll(w http.ResponseWriter, r *http.Request) {
-	page, limit := galleryPageLimit(r.URL.Query(), 500, false)
+	page, limit := galleryPageLimit(r.URL.Query(), 500)
 	files, total, err := a.queryGalleryFiles(r, galleryQuery{typeName: r.URL.Query().Get("type"), pinnedOnly: truthy(r.URL.Query().Get("pinned")), pinnedFirst: truthy(r.URL.Query().Get("pinnedFirst")), limit: limit, offset: (page - 1) * limit})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "database downloads query failed")
@@ -29,7 +29,7 @@ func (a *App) handleAPIDownloadsGroup(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	page, limit := galleryPageLimit(r.URL.Query(), 500, true)
+	page, limit := galleryPageLimit(r.URL.Query(), 500)
 	files, total, err := a.queryGalleryFiles(r, galleryQuery{perGroup: true, groupID: groupID, typeName: r.URL.Query().Get("type"), pinnedOnly: truthy(r.URL.Query().Get("pinned")), pinnedFirst: truthy(r.URL.Query().Get("pinnedFirst")), limit: limit, offset: max(0, (page-1)*limit)})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "database downloads query failed")
@@ -40,7 +40,7 @@ func (a *App) handleAPIDownloadsGroup(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleAPIDownloadsSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	page, limit := galleryPageLimit(r.URL.Query(), 200, false)
+	page, limit := galleryPageLimit(r.URL.Query(), 200)
 	if q == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"files": []any{}, "total": 0, "page": page, "totalPages": 0})
 		return
@@ -59,7 +59,10 @@ type galleryQuery struct {
 	limit, offset                             int
 }
 
-func galleryPageLimit(values url.Values, cap int, allowNegative bool) (int, int) {
+// galleryPageLimit clamps page/limit to sane bounds. A negative limit used
+// to mean "no limit" (LIMIT -1) on the per-group route, which could dump
+// the whole catalog in one response; every route is capped now.
+func galleryPageLimit(values url.Values, cap int) (int, int) {
 	page, err := strconv.Atoi(values.Get("page"))
 	if err != nil || page < 1 {
 		page = 1
@@ -67,9 +70,6 @@ func galleryPageLimit(values url.Values, cap int, allowNegative bool) (int, int)
 	limit, err := strconv.Atoi(values.Get("limit"))
 	if err != nil || limit == 0 {
 		limit = 50
-	}
-	if allowNegative && limit < 0 {
-		return page, -1
 	}
 	if limit < 1 {
 		limit = 50

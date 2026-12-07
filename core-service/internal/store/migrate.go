@@ -78,16 +78,59 @@ func sqliteDSN(path string) string {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// Per-connection cache and WAL limits (see configure): a 64 MiB page
+	// cache, checkpoint the WAL after ~4 MiB of frames, and never let the
+	// -wal file grow past 64 MiB. auto_vacuum lives here too: configure's
+	// multi-statement Exec only reliably applies its first statement, so
+	// persistent pragmas must be set per connection.
+	q.Add("_pragma", "cache_size(-64000)")
+	q.Add("_pragma", "wal_autocheckpoint(1000)")
+	q.Add("_pragma", "journal_size_limit(67108864)")
+	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
 func configure(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`)
-	if err != nil {
+	// journal_mode is the one database-level setting: it must be applied
+	// as a single statement (it returns a row), and its value is verified
+	// because a database that cannot switch to WAL (read-only file, a
+	// network filesystem that refuses it) must fail startup loudly.
+	// auto_vacuum=INCREMENTAL is set per connection by the DSN; on a
+	// database created before this release it only takes effect after the
+	// next VACUUM, which the daily snapshot loop performs via
+	// incremental_vacuum once the freelist is large enough.
+	var mode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
 		return fmt.Errorf("configure sqlite: %w", err)
 	}
+	if mode != "wal" {
+		return fmt.Errorf("configure sqlite: journal_mode is %q, want wal", mode)
+	}
 	return nil
+}
+
+// Close checkpoints the WAL and closes both pools. Checkpointing on
+// shutdown keeps the -wal file from growing across restarts and leaves a
+// clean db.sqlite behind; a checkpoint that fails because readers are still
+// active is reported, not hidden, and the pools are closed regardless.
+func (db *DB) Close() error {
+	if db == nil {
+		return nil
+	}
+	var err error
+	if db.Writer != nil {
+		if _, checkpointErr := db.Writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); checkpointErr != nil {
+			err = errors.Join(err, fmt.Errorf("checkpoint WAL: %w", checkpointErr))
+		}
+	}
+	if db.Reader != nil {
+		err = errors.Join(err, db.Reader.Close())
+	}
+	if db.Writer != nil {
+		err = errors.Join(err, db.Writer.Close())
+	}
+	return err
 }
 
 // RunMigrations is idempotent and safe for a database created by the existing
@@ -96,42 +139,112 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 	if db == nil {
 		return 0, errors.New("nil sqlite database")
 	}
+	if err := createMigrationLedger(ctx, db); err != nil {
+		return 0, err
+	}
+	for _, step := range []migrationStep{
+		{"base_schema", migrateBaseSchema},
+		{"aux_tables", migrateAuxTables},
+		{"forward_queue", migrateForwardQueue},
+		{"derived_and_engine", migrateDerivedAndEngine},
+		{"work_columns", migrateWorkColumns},
+		{"download_columns", migrateDownloadColumns},
+		{"message_archive", migrateMessageArchive},
+		{"story_message_ids", migrateStoryMessageIDs},
+	} {
+		if err := step.run(ctx, db); err != nil {
+			return 0, err
+		}
+		if err := recordMigration(ctx, db, step.name); err != nil {
+			return 0, err
+		}
+	}
+	// Startup recovery, not a migration step: it re-runs on every boot and
+	// is deliberately not recorded in tgdl_schema_migrations.
+	if err := recoverInterruptedRows(ctx, db); err != nil {
+		return 0, err
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, `SELECT version FROM tgdl_schema_meta LIMIT 1`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return version, nil
+}
+
+// migrationStep is one idempotent schema step. Steps stay idempotent
+// (CREATE IF NOT EXISTS / column checks) and are re-run on every start;
+// tgdl_schema_migrations only records that a step has applied, so a
+// failed boot can resume without guessing.
+type migrationStep struct {
+	name string
+	run  func(context.Context, *sql.DB) error
+}
+
+// createMigrationLedger creates the applied-steps ledger. It is separate
+// from tgdl_schema_meta: that version stays 1 for backup/restore
+// compatibility checks, while this table names the steps that ran.
+func createMigrationLedger(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("create migration ledger: %w", err)
+	}
+	return nil
+}
+
+func recordMigration(ctx context.Context, db *sql.DB, name string) error {
+	if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO tgdl_schema_migrations(name, applied_at) VALUES(?, ?)`, name, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	return nil
+}
+
+// migrateBaseSchema applies the embedded base schema, reconciling databases created by
+// older Node releases first, and records schema version 1.
+func migrateBaseSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return errors.New("nil sqlite database")
+	}
 	var tables int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='downloads'`).Scan(&tables); err != nil {
-		return 0, fmt.Errorf("inspect schema: %w", err)
+		return fmt.Errorf("inspect schema: %w", err)
 	}
 	schema, err := schemaFS.ReadFile("schema.sql")
 	if err != nil {
-		return 0, fmt.Errorf("read embedded schema: %w", err)
+		return fmt.Errorf("read embedded schema: %w", err)
 	}
 	if tables != 0 {
 		// Databases created by older Node releases lack columns and tables
 		// that later releases added lazily (or never). Add what is missing
 		// before the base schema creates indexes that reference them.
 		if err := reconcileSchema(ctx, db, string(schema)); err != nil {
-			return 0, fmt.Errorf("upgrade older database schema: %w", err)
+			return fmt.Errorf("upgrade older database schema: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, makeIdempotent(string(schema))); err != nil {
-		return 0, fmt.Errorf("apply base schema: %w", err)
+		return fmt.Errorf("apply base schema: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_schema_meta (version INTEGER NOT NULL); INSERT INTO tgdl_schema_meta(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM tgdl_schema_meta);`); err != nil {
-		return 0, fmt.Errorf("record schema version: %w", err)
+		return fmt.Errorf("record schema version: %w", err)
 	}
+	return nil
+}
+
+// migrateAuxTables creates the file-cleanup outbox, verified-media cache, ingest journal
+// and processing-history tables.
+func migrateAuxTables(ctx context.Context, db *sql.DB) error {
 	// File cleanup is a durable outbox: a process exit between the database
 	// commit and unlink must not silently abandon files or undo deleted rows.
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_file_cleanup (path TEXT PRIMARY KEY NOT NULL)`); err != nil {
-		return 0, fmt.Errorf("create file cleanup queue: %w", err)
+		return fmt.Errorf("create file cleanup queue: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_verified_media (
 		path TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, sha256 TEXT NOT NULL, fingerprint TEXT NOT NULL
 	)`); err != nil {
-		return 0, fmt.Errorf("create verified media cache: %w", err)
+		return fmt.Errorf("create verified media cache: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_ingest_files (
         path TEXT PRIMARY KEY NOT NULL, item TEXT NOT NULL, generation INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT ''
     )`); err != nil {
-		return 0, fmt.Errorf("create ingest journal: %w", err)
+		return fmt.Errorf("create ingest journal: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_processing_attempts (
 		id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, group_name TEXT NOT NULL DEFAULT '', message_id INTEGER NOT NULL,
@@ -141,31 +254,37 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 		local_delete_status TEXT NOT NULL DEFAULT 'not_requested', local_delete_reason TEXT NOT NULL DEFAULT '', local_deleted INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
-		return 0, fmt.Errorf("create processing history: %w", err)
+		return fmt.Errorf("create processing history: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_processing_attempts_group_id ON tgdl_processing_attempts(group_id,id DESC)`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_processing_attempts_message ON tgdl_processing_attempts(group_id,message_id,id DESC)`); err != nil {
-		return 0, err
+		return err
 	}
-	// The startup recovery below only touches unfinished attempts; these
+	// Startup recovery only touches unfinished attempts; these
 	// partial indexes keep it from scanning the whole history on every boot.
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_processing_attempts_open ON tgdl_processing_attempts(id) WHERE outcome='processing';
 		CREATE INDEX IF NOT EXISTS idx_tgdl_processing_attempts_forward_open ON tgdl_processing_attempts(forward_status) WHERE forward_status IN ('pending','processing')`); err != nil {
-		return 0, err
+		return err
 	}
+	return nil
+}
+
+// migrateForwardQueue creates the forward queue with its backfilled columns, indexes and
+// state tables.
+func migrateForwardQueue(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_forward_queue (
 		id INTEGER PRIMARY KEY AUTOINCREMENT, history_id INTEGER NOT NULL DEFAULT 0, group_id TEXT NOT NULL, group_name TEXT NOT NULL DEFAULT '',
 		message_id INTEGER NOT NULL, file_name TEXT NOT NULL DEFAULT '', topic_id INTEGER NOT NULL DEFAULT 0, caption TEXT NOT NULL DEFAULT '',
 		record_id INTEGER NOT NULL DEFAULT 0, file_path TEXT NOT NULL DEFAULT '', facts_json TEXT NOT NULL DEFAULT '{}', source_message BLOB NOT NULL DEFAULT X'', forward_config_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending',
 		reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
-		return 0, fmt.Errorf("create forward queue: %w", err)
+		return fmt.Errorf("create forward queue: %w", err)
 	}
 	columns, err := db.QueryContext(ctx, `PRAGMA table_info(tgdl_forward_queue)`)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	hasForwardConfig := false
 	hasForwardStage, hasForwardDestinations, hasForwardAttempts, hasForwardRetryAt, hasForwardSourceKind, hasSourceMessage := false, false, false, false, false, false
@@ -175,7 +294,7 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 		var defaultValue any
 		if err := columns.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
 			columns.Close()
-			return 0, err
+			return err
 		}
 		if name == "forward_config_json" {
 			hasForwardConfig = true
@@ -200,41 +319,41 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 		}
 	}
 	if err := columns.Close(); err != nil {
-		return 0, err
+		return err
 	}
 	if !hasForwardConfig {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN forward_config_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
-			return 0, fmt.Errorf("add forward queue config snapshot: %w", err)
+			return fmt.Errorf("add forward queue config snapshot: %w", err)
 		}
 	}
 	if !hasForwardStage {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN stage TEXT NOT NULL DEFAULT 'forward'`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if !hasForwardDestinations {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN destinations_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if !hasForwardAttempts {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if !hasForwardRetryAt {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if !hasForwardSourceKind {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN source_kind TEXT NOT NULL DEFAULT ''`); err != nil {
-			return 0, fmt.Errorf("add forward queue source kind: %w", err)
+			return fmt.Errorf("add forward queue source kind: %w", err)
 		}
 	}
 	if !hasSourceMessage {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_forward_queue ADD COLUMN source_message BLOB NOT NULL DEFAULT X''`); err != nil {
-			return 0, fmt.Errorf("add forward queue source message: %w", err)
+			return fmt.Errorf("add forward queue source message: %w", err)
 		}
 	}
 	// Only once, when the column arrives: later rows set source_kind on insert.
@@ -249,18 +368,18 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 				SELECT 1 FROM tgdl_forward_queue existing
 				WHERE existing.group_id=tgdl_forward_queue.group_id AND existing.message_id=tgdl_forward_queue.message_id AND existing.source_kind='scan_direct'
 			)`); err != nil {
-			return 0, fmt.Errorf("backfill direct scan deduplication keys: %w", err)
+			return fmt.Errorf("backfill direct scan deduplication keys: %w", err)
 		}
 	}
 	// Early builds of the forward queue keyed the scan dedupe index on the
 	// stage; rebuild it only when that older definition is still present.
 	var scanOnceSQL sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_tgdl_forward_scan_once'`).Scan(&scanOnceSQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		return err
 	}
 	if scanOnceSQL.Valid && !strings.Contains(scanOnceSQL.String, "source_kind") {
 		if _, err := db.ExecContext(ctx, `DROP INDEX idx_tgdl_forward_scan_once`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_forward_queue_state (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0);
@@ -270,107 +389,113 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_tgdl_forward_scan_once ON tgdl_forward_queue(group_id,message_id) WHERE source_kind='scan_direct';
 		CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_message ON tgdl_forward_queue(group_id,message_id);
 		CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_history ON tgdl_forward_queue(history_id) WHERE history_id<>0;`); err != nil {
-		return 0, fmt.Errorf("create independent forward queue state: %w", err)
+		return fmt.Errorf("create independent forward queue state: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_status ON tgdl_forward_queue(status,id)`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_due ON tgdl_forward_queue(status,retry_at,id)`); err != nil {
-		return 0, err
+		return err
 	}
 	// Match the actionable Queue UI's priority expression and id DESC ordering.
 	// A plain (status,id) index cannot satisfy ORDER BY CASE(status).
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_page ON tgdl_forward_queue(
 		(CASE status WHEN 'pending' THEN 0 WHEN 'processing' THEN 1 WHEN 'uncertain' THEN 2 ELSE 3 END), id DESC
 	) WHERE status IN ('pending','processing','failed','interrupted','uncertain')`); err != nil {
-		return 0, fmt.Errorf("create forward queue pagination index: %w", err)
+		return fmt.Errorf("create forward queue pagination index: %w", err)
 	}
-	now := time.Now().UnixMilli()
-	// Only a destination that was being sent can have reached Telegram; a job
-	// stopped before that (pacing, FloodWait gate, fallback download) is safe
-	// to run again.
-	if _, err := db.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='uncertain',reason='server restarted while Telegram delivery outcome was unknown',updated_at=?,completed_at=? WHERE status='processing' AND instr(destinations_json,'"status":"processing"')>0`, now, now); err != nil {
-		return 0, err
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='pending',reason='server restarted before forwarding completed',retry_at=0,updated_at=? WHERE status='processing'`, now); err != nil {
-		return 0, err
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET outcome='interrupted',reason='server restarted before processing completed',completed_at=? WHERE outcome='processing'`, now); err != nil {
-		return 0, err
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='uncertain',forward_reason='server restarted while Telegram delivery outcome was unknown',completed_at=?
-		WHERE forward_status<>'uncertain' AND id IN (SELECT history_id FROM tgdl_forward_queue WHERE status='uncertain' AND history_id<>0)`, now); err != nil {
-		return 0, err
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='interrupted',forward_reason='server restarted before forwarding completed',completed_at=?
-		WHERE forward_status IN ('pending','processing') AND ((forward_status='processing' AND NOT EXISTS (SELECT 1 FROM tgdl_forward_queue q WHERE q.history_id=tgdl_processing_attempts.id AND q.status='uncertain'))
-		OR (forward_status='pending' AND NOT EXISTS (SELECT 1 FROM tgdl_forward_queue q WHERE q.history_id=tgdl_processing_attempts.id AND q.status IN ('pending','processing','uncertain'))))`, now); err != nil {
-		return 0, err
-	}
+	return nil
+}
+
+// migrateDerivedAndEngine creates the derived-cleanup and message-generation tables and applies
+// the engine schema.
+func migrateDerivedAndEngine(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_derived_cleanup (area TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(area,path))`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS tgdl_message_generations (
       group_id TEXT NOT NULL,message_id INTEGER NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(group_id,message_id))`); err != nil {
-		return 0, err
+		return err
 	}
 	engineSchema, err := schemaFS.ReadFile("engine_schema.sql")
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if _, err = db.ExecContext(ctx, string(engineSchema)); err != nil {
-		return 0, fmt.Errorf("create engine schema: %w", err)
+		return fmt.Errorf("create engine schema: %w", err)
 	}
+	return nil
+}
+
+// migrateWorkColumns adds the queue columns (origin, ttl_seconds, refresh_required, paused)
+// and rebuilds the priority index once.
+func migrateWorkColumns(ctx context.Context, db *sql.DB) error {
 	var pausedColumn int
 	var originColumn int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='origin'`).Scan(&originColumn); err != nil {
-		return 0, err
+		return err
 	}
 	if originColumn == 0 {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN origin TEXT NOT NULL DEFAULT 'live'`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	// Self-destructing media jumps the queue; the claim order (and so this
 	// index) gained a TTL lane. Rebuild an index from older releases once.
 	var ttlColumn int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='ttl_seconds'`).Scan(&ttlColumn); err != nil {
-		return 0, err
+		return err
 	}
 	if ttlColumn == 0 {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN ttl_seconds INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	var prioritySQL sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_tgdl_work_priority'`).Scan(&prioritySQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		return err
 	}
 	if prioritySQL.Valid && !strings.Contains(prioritySQL.String, "ttl_seconds") {
 		if _, err := db.ExecContext(ctx, `DROP INDEX idx_tgdl_work_priority`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_work_priority ON tgdl_work(status,paused,CASE WHEN ttl_seconds>0 THEN 0 WHEN origin='history' THEN 2 ELSE 1 END,id)`); err != nil {
-		return 0, err
+		return err
 	}
 	var refreshColumn int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='refresh_required'`).Scan(&refreshColumn); err != nil {
-		return 0, err
+		return err
 	}
 	if refreshColumn == 0 {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN refresh_required INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='paused'`).Scan(&pausedColumn); err != nil {
-		return 0, fmt.Errorf("inspect queue schema: %w", err)
+		return fmt.Errorf("inspect queue schema: %w", err)
 	}
 	if pausedColumn == 0 {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return 0, fmt.Errorf("add queue pause state: %w", err)
+			return fmt.Errorf("add queue pause state: %w", err)
 		}
 	}
+	// Cumulative FloodWait budget for a queued item (P1-6): without it a
+	// FloodWait reschedules forever and never spends a retry attempt.
+	var floodWaitColumn int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='flood_wait_ms'`).Scan(&floodWaitColumn); err != nil {
+		return fmt.Errorf("inspect queue schema: %w", err)
+	}
+	if floodWaitColumn == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN flood_wait_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add flood wait budget: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateDownloadColumns adds media-fact, archive and topic columns to downloads.
+func migrateDownloadColumns(ctx context.Context, db *sql.DB) error {
 	// Descriptive Telegram media facts for likely-duplicate detection. Added
 	// columns only; existing rows simply keep NULLs.
 	for _, column := range []struct{ name, kind string }{
@@ -382,11 +507,11 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 	} {
 		var exists int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name=?`, column.name).Scan(&exists); err != nil {
-			return 0, err
+			return err
 		}
 		if exists == 0 {
 			if _, err := db.ExecContext(ctx, `ALTER TABLE downloads ADD COLUMN `+column.name+` `+column.kind); err != nil {
-				return 0, fmt.Errorf("add media fact %s: %w", column.name, err)
+				return fmt.Errorf("add media fact %s: %w", column.name, err)
 			}
 		}
 	}
@@ -398,11 +523,11 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 	} {
 		var exists int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name=?`, column.name).Scan(&exists); err != nil {
-			return 0, err
+			return err
 		}
 		if exists == 0 {
 			if _, err := db.ExecContext(ctx, `ALTER TABLE downloads ADD COLUMN `+column.name+` `+column.kind); err != nil {
-				return 0, fmt.Errorf("add archive column %s: %w", column.name, err)
+				return fmt.Errorf("add archive column %s: %w", column.name, err)
 			}
 		}
 	}
@@ -413,17 +538,29 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 	} {
 		var exists int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name=?`, column.name).Scan(&exists); err != nil {
-			return 0, err
+			return err
 		}
 		if exists == 0 {
 			if _, err := db.ExecContext(ctx, `ALTER TABLE downloads ADD COLUMN `+column.name+` `+column.kind); err != nil {
-				return 0, fmt.Errorf("add topic column %s: %w", column.name, err)
+				return fmt.Errorf("add topic column %s: %w", column.name, err)
 			}
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_downloads_topic ON downloads(group_id, topic_id, id) WHERE topic_id IS NOT NULL`); err != nil {
-		return 0, err
+		return err
 	}
+	// The disk rotator's candidate scan (pinned=0, rescued_at IS NULL,
+	// ORDER BY created_at, id). schema.sql is generated from the Node
+	// contract schema, so this Go-owned index lives here with the other
+	// Go-owned downloads indexes instead of in the generated file.
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_downloads_rotator ON downloads(created_at, id) WHERE pinned=0 AND rescued_at IS NULL`); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateMessageArchive creates the message archive with trigram full-text search and its triggers.
+func migrateMessageArchive(ctx context.Context, db *sql.DB) error {
 	// Message archive (#126): every message of chats with archiveMessages
 	// on, kept after Telegram deletes it. Trigram full-text search works for
 	// any script, Thai and Chinese included.
@@ -449,33 +586,61 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 		END`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return 0, fmt.Errorf("message archive schema: %w", err)
+			return fmt.Errorf("message archive schema: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS archive_locations (
 		id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_downloads_archive ON downloads(archive_location) WHERE archive_location IS NOT NULL`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_source_hash ON downloads(source_hash) WHERE source_hash IS NOT NULL`); err != nil {
-		return 0, err
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_media_facts ON downloads(file_type, media_duration_ms, media_width, media_height) WHERE media_width IS NOT NULL OR media_duration_ms IS NOT NULL`); err != nil {
-		return 0, err
+		return err
 	}
-	var version int
+	return nil
+}
+
+// migrateStoryMessageIDs relocates story rows out of the message ID namespace.
+func migrateStoryMessageIDs(ctx context.Context, db *sql.DB) error {
 	// The old runtime placed stories in the message ID namespace. Relocate
 	// only positively identified story rows; keep row IDs, files and metadata.
 	// A conflicting reserved key is an error, never permission to overwrite.
 	if _, err := db.ExecContext(ctx, `UPDATE downloads SET message_id=4294967296+message_id WHERE file_type='stories' AND message_id BETWEEN 1 AND 2147483647`); err != nil {
-		return 0, fmt.Errorf("separate story catalog identifiers: %w", err)
+		return fmt.Errorf("separate story catalog identifiers: %w", err)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT version FROM tgdl_schema_meta LIMIT 1`).Scan(&version); err != nil {
-		return 0, fmt.Errorf("read schema version: %w", err)
+	return nil
+}
+
+// recoverInterruptedRows marks rows left unfinished by a server restart.
+func recoverInterruptedRows(ctx context.Context, db *sql.DB) error {
+	now := time.Now().UnixMilli()
+	// Only a destination that was being sent can have reached Telegram; a job
+	// stopped before that (pacing, FloodWait gate, fallback download) is safe
+	// to run again.
+	if _, err := db.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='uncertain',reason='server restarted while Telegram delivery outcome was unknown',updated_at=?,completed_at=? WHERE status='processing' AND instr(destinations_json,'"status":"processing"')>0`, now, now); err != nil {
+		return err
 	}
-	return version, nil
+	if _, err := db.ExecContext(ctx, `UPDATE tgdl_forward_queue SET status='pending',reason='server restarted before forwarding completed',retry_at=0,updated_at=? WHERE status='processing'`, now); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET outcome='interrupted',reason='server restarted before processing completed',completed_at=? WHERE outcome='processing'`, now); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='uncertain',forward_reason='server restarted while Telegram delivery outcome was unknown',completed_at=?
+		WHERE forward_status<>'uncertain' AND id IN (SELECT history_id FROM tgdl_forward_queue WHERE status='uncertain' AND history_id<>0)`, now); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tgdl_processing_attempts SET forward_status='interrupted',forward_reason='server restarted before forwarding completed',completed_at=?
+		WHERE forward_status IN ('pending','processing') AND ((forward_status='processing' AND NOT EXISTS (SELECT 1 FROM tgdl_forward_queue q WHERE q.history_id=tgdl_processing_attempts.id AND q.status='uncertain'))
+		OR (forward_status='pending' AND NOT EXISTS (SELECT 1 FROM tgdl_forward_queue q WHERE q.history_id=tgdl_processing_attempts.id AND q.status IN ('pending','processing','uncertain'))))`, now); err != nil {
+		return err
+	}
+	return nil
 }
 
 func makeIdempotent(schema string) string {

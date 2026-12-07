@@ -276,34 +276,53 @@ func (l *Library) Ingest(ctx context.Context, item Item, client Client) (Record,
 // existingByHash and reuseByHash match a catalog row by the published bytes
 // or by Telegram's original bytes (source_hash), for each given hash: the
 // download's own hash first, then its original when relabelling changed it.
+// Both hashes are checked in one query so a download costs one lookup,
+// not one per hash per column.
 func (l *Library) existingByHash(ctx context.Context, item Item, sums ...string) (Record, bool, error) {
-	for _, sum := range sums {
-		if sum == "" {
-			continue
-		}
-		if record, found, err := l.existing(ctx, item, `d.file_hash=?`, sum); err != nil || found {
-			return record, found, err
-		}
-		if record, found, err := l.existing(ctx, item, `d.source_hash=?`, sum); err != nil || found {
-			return record, found, err
-		}
+	hashes := uniqueHashes(sums)
+	if len(hashes) == 0 {
+		return Record{}, false, nil
 	}
-	return Record{}, false, nil
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")
+	args := make([]any, 0, 2*len(hashes))
+	for _, sum := range hashes {
+		args = append(args, sum)
+	}
+	for _, sum := range hashes {
+		args = append(args, sum)
+	}
+	return l.existing(ctx, item, `d.file_hash IN (`+marks+`) OR d.source_hash IN (`+marks+`)`, args...)
 }
 
 func (l *Library) reuseByHash(ctx context.Context, item Item, sums ...string) (Record, bool, error) {
+	hashes := uniqueHashes(sums)
+	if len(hashes) == 0 {
+		return Record{}, false, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(hashes)), ",")
+	args := make([]any, 0, 2*len(hashes)+1)
+	for _, sum := range hashes {
+		args = append(args, sum)
+	}
+	for _, sum := range hashes {
+		args = append(args, sum)
+	}
+	args = append(args, item.Identity.Size)
+	return l.reuse(ctx, item, `(d.file_hash IN (`+marks+`) OR d.source_hash IN (`+marks+`)) AND d.file_size=?`, args...)
+}
+
+// uniqueHashes drops empty and duplicate hashes, preserving order.
+func uniqueHashes(sums []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(sums))
 	for _, sum := range sums {
-		if sum == "" {
+		if sum == "" || seen[sum] {
 			continue
 		}
-		if record, found, err := l.reuse(ctx, item, `d.file_hash=? AND d.file_size=?`, sum, item.Identity.Size); err != nil || found {
-			return record, found, err
-		}
-		if record, found, err := l.reuse(ctx, item, `d.source_hash=? AND d.file_size=?`, sum, item.Identity.Size); err != nil || found {
-			return record, found, err
-		}
+		seen[sum] = true
+		out = append(out, sum)
 	}
-	return Record{}, false, nil
+	return out
 }
 
 type hashClient struct {
@@ -313,6 +332,23 @@ type hashClient struct {
 
 func (c hashClient) Download(ctx context.Context, id telegram.MediaIdentity, w io.Writer) error {
 	return c.Client.Download(ctx, id, io.MultiWriter(w, c.digest))
+}
+
+// DownloadFrom resumes a transfer from offset, hashing only the resumed
+// suffix: the retained prefix is hashed separately via HashPrefix before
+// this runs, so the digest still covers the whole file.
+func (c hashClient) DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error {
+	oc, ok := c.Client.(OffsetClient)
+	if !ok {
+		return errors.New("Telegram download client does not support resuming")
+	}
+	return oc.DownloadFrom(ctx, id, offset, io.MultiWriter(w, c.digest))
+}
+
+// HashPrefix hashes bytes already written to a retained .part file.
+func (c hashClient) HashPrefix(r io.Reader) error {
+	_, err := io.Copy(c.digest, r)
+	return err
 }
 
 func safeComponent(value string) string {

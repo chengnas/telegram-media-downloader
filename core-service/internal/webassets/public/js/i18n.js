@@ -11,6 +11,20 @@ let dict = {};
 let active = 'en';
 let listeners = new Set();
 let requestId = 0;
+// Cache-buster derived from this module's own served URL: static.go
+// appends ?v=<AppVersion>-<assetRevision> to every JS import, so locale
+// fetches reuse the same single revision instead of a second hand-written
+// literal. Falls back when served outside tgdl-server (no rewrite).
+const CACHE_BUSTER = (() => {
+    try {
+        return new URL(import.meta.url).searchParams.get('v') || 'backup-zh2';
+    } catch {
+        return 'backup-zh2';
+    }
+})();
+// Per-language merged dictionaries — a language switch re-renders from
+// cache instead of re-fetching both packs over the network.
+const _dictCache = new Map();
 
 function detect() {
     const stored = localStorage.getItem(LS_KEY);
@@ -22,17 +36,26 @@ function detect() {
 }
 
 async function load(lang) {
+    const cached = _dictCache.get(lang);
+    if (cached) return cached;
     const read = async (name) => {
         try {
-            const res = await fetch(`/locales/${encodeURIComponent(name)}.json?v=backup-zh2`);
+            const res = await fetch(`/locales/${encodeURIComponent(name)}.json?v=${CACHE_BUSTER}`);
             if (!res.ok) throw new Error('not found');
             return await res.json();
         } catch {
             return {};
         }
     };
-    const english = await read(FALLBACK);
-    return lang === FALLBACK ? english : { ...english, ...(await read(lang)) };
+    // Parallel: the old code awaited English, then the target language,
+    // serializing two round trips on every language switch.
+    const [english, other] = await Promise.all([
+        read(FALLBACK),
+        lang === FALLBACK ? Promise.resolve({}) : read(lang),
+    ]);
+    const merged = lang === FALLBACK ? english : { ...english, ...other };
+    _dictCache.set(lang, merged);
+    return merged;
 }
 
 export function t(key, fallback) {

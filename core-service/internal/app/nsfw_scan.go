@@ -512,4 +512,5 @@ func (a *App) logf(format string, args ...any) {
 	if a.output != nil {
 		fmt.Fprintf(a.output, format+"\n", args...)
 	}
+	a.recordLog("app", "info", fmt.Sprintf(format, args...))
 }

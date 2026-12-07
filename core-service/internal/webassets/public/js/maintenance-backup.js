@@ -245,28 +245,77 @@ function _renderStats() {
     }
 }
 
+// Single round trip for destinations + per-destination statuses
+// (GET /api/backup/destinations/overview). The old code fanned out one
+// /destinations/{id}/status request per destination on every load and
+// every WS event. Throws on transport / server errors so callers can
+// decide between a toast (user-initiated) and a log line (background).
+async function _fetchOverview() {
+    const r = await api.get('/api/backup/destinations/overview', { timeoutMs: 15000 });
+    _destinations = Array.isArray(r.destinations) ? r.destinations : [];
+    _statuses = new Map();
+    for (const [key, value] of Object.entries(r.statuses || {})) {
+        _statuses.set(Number(key), value);
+    }
+    return r;
+}
+
 async function _refreshStatuses() {
-    await Promise.all(
-        _destinations.map(async (d) => {
-            try {
-                const r = await api.get(`/api/backup/destinations/${d.id}/status`);
-                _statuses.set(d.id, r);
-            } catch {
-                /* leave stale */
-            }
-        }),
-    );
+    try {
+        await _fetchOverview();
+    } catch (e) {
+        // Background refresh — keep the stale cards, but never swallow
+        // the failure silently.
+        console.error('[backup] status refresh failed:', e);
+    }
     _renderAll();
 }
 
 async function _refreshDestinations() {
     try {
-        const r = await api.get('/api/backup/destinations');
-        _destinations = Array.isArray(r.destinations) ? r.destinations : [];
-        await _refreshStatuses();
+        await _fetchOverview();
+        _renderAll();
     } catch (e) {
+        console.error('[backup] destinations refresh failed:', e);
         showToast(e?.data?.error || e.message || 'Failed', 'error');
     }
+}
+
+// Throttled + deduped live refresh shared by the three WS completion
+// events (backup_done / backup_error / backup_queue_drained): bursts
+// collapse into one in-flight fetch plus one trailing fetch, and the
+// recent-jobs strip refreshes in the same pass instead of as a second
+// chained request per event.
+let _liveRefreshInFlight = null;
+let _liveRefreshQueued = false;
+let _liveRefreshLastAt = 0;
+function _refreshBackupLive() {
+    if (_liveRefreshInFlight) {
+        _liveRefreshQueued = true;
+        return _liveRefreshInFlight;
+    }
+    const sinceLast = Date.now() - _liveRefreshLastAt;
+    if (sinceLast < 1000) {
+        if (_liveRefreshQueued) return Promise.resolve();
+        _liveRefreshQueued = true;
+        return new Promise((resolve) => {
+            setTimeout(() => {
+                _liveRefreshQueued = false;
+                resolve(_refreshBackupLive());
+            }, 1000 - sinceLast);
+        });
+    }
+    _liveRefreshLastAt = Date.now();
+    _liveRefreshInFlight = Promise.allSettled([_refreshStatuses(), _refreshRecent()]).finally(
+        () => {
+            _liveRefreshInFlight = null;
+            if (_liveRefreshQueued) {
+                _liveRefreshQueued = false;
+                _refreshBackupLive();
+            }
+        },
+    );
+    return _liveRefreshInFlight;
 }
 
 async function _refreshRecent() {
@@ -283,8 +332,10 @@ async function _refreshRecent() {
         }
         empty?.classList.add('hidden');
         root.innerHTML = jobs.map(_renderRecentRow).join('');
-    } catch {
-        /* non-fatal */
+    } catch (e) {
+        // Non-fatal for the page, but log it — a silently empty strip
+        // used to hide a broken /jobs/recent endpoint.
+        console.error('[backup] recent jobs refresh failed:', e);
     }
 }
 
@@ -806,16 +857,13 @@ function _wireWs() {
         }
     });
     ws.on('backup_done', () => {
-        _refreshStatuses().catch(() => {});
-        _refreshRecent().catch(() => {});
+        _refreshBackupLive();
     });
     ws.on('backup_error', () => {
-        _refreshStatuses().catch(() => {});
-        _refreshRecent().catch(() => {});
+        _refreshBackupLive();
     });
     ws.on('backup_queue_drained', () => {
-        _refreshStatuses().catch(() => {});
-        _refreshRecent().catch(() => {});
+        _refreshBackupLive();
     });
 }
 

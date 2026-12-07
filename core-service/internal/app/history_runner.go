@@ -124,7 +124,7 @@ func (a *App) runHistory(ctx context.Context, id string) error {
 		}
 		forwardPending := 0
 		if forwardLimit > 0 {
-			if err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM tgdl_forward_queue WHERE status IN ('pending','processing')`).Scan(&forwardPending); err != nil {
+			if forwardPending, err = forwardPendingCount(ctx, a.db.Reader); err != nil {
 				return err
 			}
 		}

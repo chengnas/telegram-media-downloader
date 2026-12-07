@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/botnick/telegram-media-downloader/core-service/internal/engine"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
 )
 
@@ -451,15 +452,12 @@ func (a *App) handleFollowMigration(w http.ResponseWriter, r *http.Request) {
 	}
 	old["enabled"] = false
 	// A size-limit exemption follows the chat to its supergroup (#133).
+	// The old id is dead, so the exemption moves instead of piling up:
+	// drop the old id and add the new one once.
 	if dm, ok := config["diskManagement"].(map[string]any); ok {
 		if ids, ok := dm["sizeLimitExemptGroups"].([]any); ok {
-			oldID, has, hasNew := toString(old["id"]), false, false
-			for _, raw := range ids {
-				has = has || toString(raw) == oldID
-				hasNew = hasNew || toString(raw) == newID
-			}
-			if has && !hasNew {
-				dm["sizeLimitExemptGroups"] = append(ids, newID)
+			if remapped, moved := remapSizeExemption(ids, toString(old["id"]), newID); moved {
+				dm["sizeLimitExemptGroups"] = remapped
 			}
 		}
 	}
@@ -469,6 +467,128 @@ func (a *App) handleFollowMigration(w http.ResponseWriter, r *http.Request) {
 	}
 	a.hub.Broadcast(ws.Event{Type: "config_updated"})
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "added": added, "group": target, "previous": map[string]any{"id": old["id"], "enabled": false}})
+}
+
+// remapSizeExemption moves a size-limit exemption from a migrated chat to
+// its supergroup: every occurrence of the dead old id drops out and the
+// new id is added once. It returns false when the old id was never
+// exempt, in which case a migration must not silently exempt the new id.
+func remapSizeExemption(ids []any, oldID, newID string) ([]any, bool) {
+	hadOld, hasNew := false, false
+	out := make([]any, 0, len(ids))
+	for _, raw := range ids {
+		id := toString(raw)
+		switch {
+		case id == oldID:
+			hadOld = true
+		case id == newID:
+			hasNew = true
+			out = append(out, raw)
+		default:
+			out = append(out, raw)
+		}
+	}
+	if hadOld && !hasNew {
+		out = append(out, newID)
+	}
+	return out, hadOld
+}
+
+// remapMigratedSizeExemptions follows size-limit exemptions along group
+// upgrades as soon as a dialogs listing reports them: a migrated chat's
+// old id is dead, so an exemption left on it silently stops applying.
+// Only callers that already hold a config lock-free context should use
+// this; it takes configMu itself and saves only when something moved.
+// Failures are logged, never fatal to the listing that detected them.
+func (a *App) remapMigratedSizeExemptions(ctx context.Context, dialogs []engine.Dialog) {
+	type migration struct{ oldID, newID string }
+	var migrations []migration
+	for _, dialog := range dialogs {
+		if dialog.Access.State == "migrated" && dialog.Access.MigratedTo != "" && dialog.ID != "" {
+			migrations = append(migrations, migration{oldID: dialog.ID, newID: dialog.Access.MigratedTo})
+		}
+	}
+	if len(migrations) == 0 {
+		return
+	}
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	config, err := a.config.Load(ctx)
+	if err != nil {
+		a.logf("size exemptions: could not remap migrated chats: %v", err)
+		return
+	}
+	dm, ok := config["diskManagement"].(map[string]any)
+	if !ok {
+		return
+	}
+	ids, ok := dm["sizeLimitExemptGroups"].([]any)
+	if !ok {
+		return
+	}
+	changed := false
+	for _, m := range migrations {
+		if remapped, moved := remapSizeExemption(ids, m.oldID, m.newID); moved {
+			ids, changed = remapped, true
+		}
+	}
+	if !changed {
+		return
+	}
+	dm["sizeLimitExemptGroups"] = ids
+	if err := a.config.Save(ctx, config); err != nil {
+		a.logf("size exemptions: could not save migrated chats: %v", err)
+		return
+	}
+	a.hub.Broadcast(ws.Event{Type: "config_updated"})
+}
+
+// handleSizeLimitExemptions resolves the size-limit exemption list for
+// the settings page. An entry whose group is gone from the config has no
+// name: known=false marks it unknown/removed, and migratedTo points at
+// the supergroup when the migration was observed, so the UI can offer to
+// follow it instead of showing a bare id.
+func (a *App) handleSizeLimitExemptions(w http.ResponseWriter, r *http.Request) {
+	config, err := a.config.Load(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "config read failed")
+		return
+	}
+	byID := map[string]map[string]any{}
+	for _, group := range configuredGroupList(config) {
+		if id := toString(group["id"]); id != "" {
+			byID[id] = group
+		}
+	}
+	access := a.loadDialogAccess(r)
+	dm, _ := config["diskManagement"].(map[string]any)
+	rawIDs, _ := dm["sizeLimitExemptGroups"].([]any)
+	items := make([]map[string]any, 0, len(rawIDs))
+	seen := map[string]bool{}
+	for _, raw := range rawIDs {
+		id := toString(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		item := map[string]any{"id": id, "name": nil, "known": false, "migratedTo": nil, "accessState": nil}
+		if group := byID[id]; group != nil {
+			item["known"] = true
+			if name := toString(group["name"]); name != "" {
+				item["name"] = name
+			}
+		}
+		if state := access[id]; state != nil {
+			item["accessState"] = toString(state["state"])
+			if toString(state["state"]) == "migrated" {
+				if migratedTo := toString(state["migratedTo"]); migratedTo != "" {
+					item["migratedTo"] = migratedTo
+				}
+			}
+		}
+		items = append(items, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "items": items})
 }
 
 func (a *App) handleChatLookup(w http.ResponseWriter, r *http.Request) {

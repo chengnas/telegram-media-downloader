@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,50 @@ func TestNativeBackupHTTPAndLiveTelegramIngestion(t *testing.T) {
 	r = requestPurge(next, admin, "GET", "/api/backup/destinations/1/status", "")
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"paused":true`) {
 		t.Fatalf("restart lost pause %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestBackupDestinationsOverviewAggregatesStatuses(t *testing.T) {
+	ctx := context.Background()
+	a, err := newConfiguredTestApp(ctx, Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	admin, err := a.sessions.Create(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, err := a.sessions.Create(ctx, "guest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"first", "second"} {
+		if _, err := a.backups.Create(ctx, map[string]any{"name": name, "provider": "local", "config": map[string]any{"rootPath": t.TempDir()}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := requestPurge(a, guest, "GET", "/api/backup/destinations/overview", ""); r.Code != 403 {
+		t.Fatalf("guest can read overview: %d", r.Code)
+	}
+	r := requestPurge(a, admin, "GET", "/api/backup/destinations/overview", "")
+	if r.Code != 200 {
+		t.Fatal(r.Code, r.Body.String())
+	}
+	var response struct {
+		Destinations []map[string]any          `json:"destinations"`
+		Statuses     map[string]map[string]any `json:"statuses"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Destinations) != 2 || len(response.Statuses) != 2 {
+		t.Fatalf("overview must carry 2 destinations + 2 statuses, got %d + %d", len(response.Destinations), len(response.Statuses))
+	}
+	for _, d := range response.Destinations {
+		idNum, _ := d["id"].(float64)
+		if _, ok := response.Statuses[strconv.FormatFloat(idNum, 'f', 0, 64)]; !ok {
+			t.Fatalf("overview missing status for destination %v", d["id"])
+		}
 	}
 }

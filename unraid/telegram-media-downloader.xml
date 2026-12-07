@@ -13,12 +13,18 @@
   <WebUI>http://[IP]:[PORT:3000]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/botnick/telegram-media-downloader/main/unraid/telegram-media-downloader.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/botnick/telegram-media-downloader/main/docs/assets/favicon.png</Icon>
-  <ExtraParams>--stop-timeout 60</ExtraParams>
+  <!-- The server shuts down within 20 s; 25 s leaves headroom. The
+       entrypoint needs root to repair bind-mount ownership, then drops to
+       uid 1000 itself (the image default USER is node). Memory is 8g with
+       GOMEMLIMIT at ~75% of it; the healthcheck and log caps mirror
+       docker-compose.yml. -->
+  <ExtraParams>--stop-timeout 25 --user 0:0 --memory=8g --memory-reservation=256m --health-cmd="wget -qO- http://127.0.0.1:3000/health || exit 1" --health-interval=30s --health-timeout=5s --health-retries=3 --health-start-period=30s --log-opt max-size=10m --log-opt max-file=5 --log-opt compress=true</ExtraParams>
   <Config Name="Web UI port" Target="3000" Default="3000" Mode="tcp" Description="Dashboard port" Type="Port" Display="always" Required="true" Mask="false">3000</Config>
   <Config Name="Data" Target="/app/data" Default="/mnt/user/appdata/telegram-media-downloader" Mode="rw" Description="Database, settings, sessions and (by default) downloads" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/telegram-media-downloader</Config>
   <Config Name="Downloads" Target="/downloads" Default="/mnt/user/media/telegram" Mode="rw" Description="Where downloaded media is stored (used with TGDL_DOWNLOADS_DIR=/downloads)" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/media/telegram</Config>
   <Config Name="TGDL_DOWNLOADS_DIR" Target="TGDL_DOWNLOADS_DIR" Default="/downloads" Description="Downloads folder inside the container. Empty = /app/data/downloads" Type="Variable" Display="always" Required="false" Mask="false">/downloads</Config>
   <Config Name="TZ" Target="TZ" Default="UTC" Description="Time zone, e.g. Asia/Bangkok" Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
   <Config Name="TRUST_PROXY" Target="TRUST_PROXY" Default="" Description="Set to 1 behind one reverse proxy (SWAG, NPM, Traefik); empty when exposed directly" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="GOMEMLIMIT" Target="GOMEMLIMIT" Default="6g" Description="Go soft heap limit, ~75% of the 8g container memory limit above. Raise or lower it with the memory limit." Type="Variable" Display="advanced" Required="false" Mask="false">6g</Config>
   <Config Name="TGDL_SECURE_COOKIES" Target="TGDL_SECURE_COOKIES" Default="0" Description="1 when served over HTTPS" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
 </Container>

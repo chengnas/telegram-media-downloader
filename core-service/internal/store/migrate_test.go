@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,6 +37,48 @@ func TestRunMigrationsIsIdempotentAndPreservesSeedSchema(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("downloads table count = %d", n)
+	}
+}
+
+func TestRunMigrationsRecordsAppliedSteps(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	want := []string{"base_schema", "aux_tables", "forward_queue", "derived_and_engine", "work_columns", "download_columns", "message_archive", "story_message_ids"}
+	for run := 0; run < 2; run++ {
+		version, err := RunMigrations(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version != 1 {
+			t.Fatalf("run %d: schema version = %d, want 1", run, version)
+		}
+		rows, err := db.QueryContext(ctx, `SELECT name, applied_at FROM tgdl_schema_migrations ORDER BY rowid`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for rows.Next() {
+			var name string
+			var appliedAt int64
+			if err := rows.Scan(&name, &appliedAt); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			if appliedAt <= 0 {
+				t.Fatalf("step %s recorded without an applied_at timestamp", name)
+			}
+			got = append(got, name)
+		}
+		rows.Close()
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("run %d: recorded steps = %v, want %v", run, got, want)
+		}
 	}
 }
 
@@ -108,7 +151,7 @@ func TestEveryPooledConnectionHasRequiredSettings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for setting, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 1} {
+			for setting, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 1, "cache_size": -64000, "wal_autocheckpoint": 1000, "journal_size_limit": 67108864, "auto_vacuum": 2} {
 				var value int
 				err = conn.QueryRowContext(ctx, "PRAGMA "+setting).Scan(&value)
 				if err != nil || value != want {
@@ -116,8 +159,60 @@ func TestEveryPooledConnectionHasRequiredSettings(t *testing.T) {
 					t.Fatalf("%s=%d want=%d err=%v", setting, value, want, err)
 				}
 			}
+			var journalMode string
+			if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil || journalMode != "wal" {
+				conn.Close()
+				t.Fatalf("journal_mode=%q err=%v", journalMode, err)
+			}
 			conn.Close()
 		}
+	}
+}
+
+// TestRotatorPartialIndexExists verifies the disk rotator's candidate scan
+// has a partial index (pinned=0, rescued_at IS NULL, created_at, id).
+func TestRotatorPartialIndexExists(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sql string
+	if err := db.Reader.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_downloads_rotator'`).Scan(&sql); err != nil {
+		t.Fatalf("rotator index missing: %v", err)
+	}
+	if !strings.Contains(sql, "pinned=0") || !strings.Contains(sql, "rescued_at IS NULL") || !strings.Contains(sql, "created_at") {
+		t.Fatalf("rotator index definition = %q", sql)
+	}
+}
+
+// TestCloseCheckpointsWALAndReopens verifies DB.Close checkpoints the WAL
+// and leaves a database that opens again with its rows intact.
+func TestCloseCheckpointsWALAndReopens(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Writer.ExecContext(ctx, `INSERT INTO kv(key,value,updated_at) VALUES('close-check','yes',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "db.sqlite-wal")); err == nil && info.Size() != 0 {
+		t.Fatalf("wal file is %d bytes after checkpointed close", info.Size())
+	}
+	reopened, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var value string
+	if err := reopened.Reader.QueryRowContext(ctx, `SELECT value FROM kv WHERE key='close-check'`).Scan(&value); err != nil || value != "yes" {
+		t.Fatalf("value after reopen = %q, %v", value, err)
 	}
 }
 

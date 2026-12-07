@@ -164,12 +164,15 @@ the range are clamped when saved.
 | `advanced.downloader.maxConcurrency` | `20` (1–100) | Most files downloading at once while the queue is long. Starts at **Concurrent downloads** and grows by up to 3 per step. Set it equal to Concurrent downloads for a fixed number. |
 | `advanced.downloader.scalerIntervalSec` | `5` (1–600) | Seconds between scaling steps. |
 | `diskManagement.enabled` | `false` | **Auto-rotate when full.** When on, the oldest downloads **and their files are deleted** until the library is under `maxTotalSize`. Pinned and rescued items, files still downloading and files outside the downloads folder are never deleted. |
-| `diskManagement.maxTotalSize` | `50GB` | Library cap, e.g. `500GB` or `1.5TB` (binary units). Measured as the sum of catalog file sizes, not free disk space. An unreadable value means no cap. |
+| `diskManagement.maxTotalSize` | `50GB` | Library cap, e.g. `500GB` or `1.5TB` (binary units). Measured as one size per stored file — a file shared by several rows counts once, as `MAX(file_size)` grouped by `file_path` — not free disk space. An unreadable value means no cap. A sweep deletes the oldest rows (`created_at`, then `id`) until the library is back under the cap. |
 | `diskManagement.maxVideoSize` | none | Largest video to download, e.g. `1GB`. Bigger videos (also videos sent as files) are skipped before they are queued, for live messages and history backfills. A message link you paste in *Download from link* still downloads. Enforced since 3.11.1. |
 | `diskManagement.maxImageSize` | none | The same for photos and images sent as files, e.g. `10MB`. |
 | `diskManagement.sizeLimitExemptGroups` | `[]` | Chat IDs (strings) that ignore `maxVideoSize` and `maxImageSize`. Set in Settings → Downloads → *Chats exempt from per-file limits*; only chats in your download list are offered. The total cap (`maxTotalSize`) still applies, and an exemption follows a basic group to its supergroup. Since 3.12.0. |
 | `diskManagement.sweepIntervalMin` | `10` (1–1440) | Minutes between rotation sweeps. The first sweep runs 5 s after start or a settings change. |
-| `advanced.diskRotator.maxDeletesPerSweep` | `5000` | Most downloads one sweep may delete. |
+| `advanced.diskRotator.maxDeletesPerSweep` | `5000` | Most downloads one sweep may delete. A sweep past the cap runs in `sweepBatch` rows per transaction until it converges or everything left is protected. |
+| `advanced.diskRotator.sweepBatch` | `50` (1–1000) | Rows deleted per transaction inside one sweep. |
+| `advanced.audit.retentionDays` | `30` (1–3650) | Days the forward-queue, cluster and MCP audit trails are kept; older rows are pruned every 6 hours. Same window as processing history. |
+| `advanced.audit.chatMessagesRetentionDays` | `0` (keep forever) | Days archived chat messages (`tgdl_chat_messages`) are kept; `0` disables pruning. The archive is a long-term store, so pruning is opt-in — set it only if the archive should expire. |
 | `advanced.integrity.intervalMin` | `60` (at least 60 is used) | Minutes between integrity sweeps, which drop catalog rows whose file is missing. Never deletes files; skips pruning when more than half of the library looks missing. |
 | `advanced.forwarder.concurrency` | `1` (1–5) | Forward jobs running at once. Higher values send several files at once and make Telegram FloodWaits more likely. |
 | `advanced.forwarder.queueSize` | `256` (1–10000) | Most pending and running forward jobs. A job added over it waits as pending and is picked up once the backlog drains. |
@@ -229,10 +232,10 @@ ignored.
 | `TGDL_SESSION_TTL_DAYS` | `7` | Lifetime of a new dashboard sign-in, 1–3650 days. |
 | `TGDL_SECURE_COOKIES` | `0` | Set to `1` when the dashboard is served over HTTPS. |
 | `TGDL_RESTART_ON_EXIT` | detected | `1` when a supervisor starts the server again after it exits with code 75 (needed for *Restart now and restore* after a whole-app restore); `0` turns the button off. Docker/Podman, systemd and PM2 are detected. |
-| `TRUST_PROXY` | `loopback` when unset | Which proxies may set `X-Forwarded-*`: a hop count (`1`), a comma list of IPs, CIDRs or `loopback`, `linklocal`, `uniquelocal`, or empty to trust none. The Compose file sets `1`. |
+| `TRUST_PROXY` | by deployment | Which proxies may set `X-Forwarded-*`: a hop count (`1`), a comma list of IPs, CIDRs or `loopback`, `linklocal`, `uniquelocal`, or empty to trust none. Default depends on how the server is deployed: native / launchers with the variable unset trust `loopback` only; `docker-compose.yml` and `docker-compose.synology.yml` set `1` (one reverse-proxy hop); the Unraid template leaves it empty (no proxy trusted — set to `1` behind SWAG, NPM or Traefik). |
 | `TGDL_CSP` | on | `off` disables the Content-Security-Policy header (emergency use only). |
 | `COMPRESSION_LEVEL` | `6` | gzip/deflate response compression level, 0–9. |
-| `TGDL_METRICS_TOKEN` | unset | When set, `GET /metrics` requires `?token=<value>`. |
+| `TGDL_METRICS_TOKEN` | unset | When set, `GET /metrics` requires `?token=<value>`. When unset, `/metrics` answers only direct loopback requests (a proxied request is never local); scrape from another host with a token. |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg used for thumbnails, seekbar previews and video operations. |
 | `FFPROBE_PATH` | `ffprobe` beside `FFMPEG_PATH`, then on `PATH` | ffprobe used to read video durations for seekbar previews. |
 | `FFMPEG_HWACCEL` | unset | Hardware video decoding for thumbnails and seekbar previews: `vaapi`, `qsv`, `cuda`, `videotoolbox`, `d3d11va` or `dxva2`. Overrides **Settings → Advanced**; a backend that fails on the host falls back to the CPU. |
@@ -246,7 +249,7 @@ ignored.
 | `WATCHTOWER_HTTP_API_TOKEN` | generated | Token shared with watchtower. When unset, it is generated once in `data/watchtower/api-token`. |
 | `PUBLIC_URL` | unset | This instance's own address as seen by cluster peers. See [Cluster mode](CLUSTER.md). |
 | `TZ` | host | Time zone for logs and schedules. |
-| `GOMEMLIMIT` | unset | Go runtime soft memory limit, e.g. `1GiB`. Not a hard cap. |
+| `GOMEMLIMIT` | unset natively; `6g` in Compose, `1536MiB` in the Synology file | Go runtime soft memory limit, e.g. `1GiB`. Not a hard cap. The Compose defaults are ~75% of their container memory limit; if the limit changes, set this to ~75% of the new limit. |
 
 Advanced update timings, rarely needed: `UPDATE_SNAPSHOT_TIMEOUT_MS`
 (900000, 15 minutes, for the pre-update database snapshot), `UPDATE_BACKUP_KEEP` (5 pre-update snapshots), `UPDATE_STALL_AFTER_MS`
@@ -297,7 +300,8 @@ Compose reads `.env` next to `docker-compose.yml`. Start from
 | Variable | Default | Meaning |
 |---|---|---|
 | `TGDL_PORT` | `3000` | Host port mapped to the container's port 3000. |
-| `TGDL_MEM_LIMIT` | `8g` | Container memory limit. |
+| `TGDL_MEM_LIMIT` | `8g` | Container memory limit. The three memory profiles are deliberately different, not a mistake: `8g` is the default Compose file for a general host, `2g` is the Synology file (`docker-compose.synology.yml`), and the `512m` in `.env.example` is a commented example for a 1 GiB host (Raspberry Pi 4) paired with `GOMEMLIMIT=320MiB`. Whichever limit applies, keep `GOMEMLIMIT` at ~75% of it — the Compose defaults already do (`6g` / `1536MiB`). |
+| `TGDL_CPUS` | `2` | CPUs the container may use. |
 | `TZ`, `TGDL_DOWNLOADS_DIR`, `TRUST_PROXY`, `TGDL_SECURE_COOKIES`, `WATCHTOWER_URL`, `WATCHTOWER_HTTP_API_TOKEN`, `TGDL_NSFW_SIDECAR_URL`, `TGDL_NSFW_API_TOKEN` | see above | Passed to the server. |
 | `WATCHTOWER_HTTP_API_PERIODIC_POLLS` | `false` | `true` lets watchtower update all containers on a schedule, not only on **Install update**. |
 | `WATCHTOWER_SCHEDULE` | `0 0 4 * * *` | When to check, as a 6-field cron (seconds first) in the container's `TZ`; default daily at 04:00. |

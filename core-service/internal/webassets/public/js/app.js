@@ -1754,9 +1754,13 @@ function renderGroupsList() {
         buckets[cat].push(g);
     }
 
-    // Sort within each section: monitored first, then by totalFiles desc
+    // Sort within each section: monitored first, then by totalFiles desc.
+    // Build the id → config map once per render: the old _monitorScore
+    // ran Array.find over state.groups on every comparison (O(n²) for
+    // large sidebars) and again per filter/count call below.
+    const _cfgById = new Map((state.groups || []).map((cg) => [String(cg.id), cg]));
     const _monitorScore = (g) => {
-        const cfg = (state.groups || []).find((cg) => String(cg.id) === String(g.id));
+        const cfg = _cfgById.get(String(g.id));
         if (!cfg) return 2; // download-only → after paused
         if (cfg.suspended || isBlockedAccess(accessFor(cfg.id, cfg))) return 3;
         return cfg.enabled !== false ? 0 : 1;
@@ -3796,6 +3800,9 @@ async function renderGroupsConfig({ restoreScroll = false } = {}) {
     }
 }
 
+let _dialogsSentinelObserver = null;
+let _dialogsRenderToken = 0;
+
 function renderDialogsList(dialogs) {
     const list = document.getElementById('groups-config-list');
     if (!list) return;
@@ -3803,7 +3810,10 @@ function renderDialogsList(dialogs) {
     if (!rows) {
         loadAddSheetModule()
             .then(() => renderDialogsList(dialogs))
-            .catch((e) => console.error('chat rows', e));
+            .catch((e) => {
+                console.error('chat rows', e);
+                showToast(i18nT('groups.load_failed', 'Failed to load dialogs'), 'error');
+            });
         return;
     }
 
@@ -3822,6 +3832,9 @@ function renderDialogsList(dialogs) {
 
     paintSelectBar(filtered, { enabled: tab === 'attention' });
     if (filtered.length === 0) {
+        _dialogsRenderToken++;
+        _dialogsSentinelObserver?.disconnect();
+        _dialogsSentinelObserver = null;
         list.removeAttribute('role');
         list.classList.remove('cr-list');
         list.innerHTML =
@@ -3849,18 +3862,58 @@ function renderDialogsList(dialogs) {
 
     list.setAttribute('role', 'list');
     list.classList.add('cr-list');
-    list.innerHTML = filtered
-        .map((d) => {
-            let accountChips = null;
-            if (showChips && Array.isArray(d.accountIds) && d.accountIds.length > 0) {
-                accountChips = d.accountIds.map((id) => {
-                    const meta = accountLabelById.get(id);
-                    return { id, label: meta?.label || id, title: meta?.title || id };
+    // Chunked render with a load-more sentinel: a multi-thousand-chat
+    // install used to dump every row into innerHTML at once. Render one
+    // FILES_PER_PAGE chunk, then append the next chunk as the sentinel
+    // scrolls into view (same pattern as the gallery). Row taps stay
+    // delegated via wireChatResultRows below, so appended rows need no
+    // re-wiring. A newer render (search keystroke, tab switch) bumps the
+    // token and disconnects the old observer.
+    const token = ++_dialogsRenderToken;
+    _dialogsSentinelObserver?.disconnect();
+    _dialogsSentinelObserver = null;
+    list.replaceChildren();
+    const selecting = tab === 'attention' && isSelecting();
+    const renderChunk = () => {
+        if (token !== _dialogsRenderToken) return false;
+        const sentinel = list.querySelector('[data-dialogs-sentinel]');
+        sentinel?.remove();
+        const start = list.querySelectorAll('.cr-row').length;
+        const chunk = filtered.slice(start, start + FILES_PER_PAGE);
+        if (chunk.length === 0) return false;
+        const html = chunk
+            .map((d) => {
+                let accountChips = null;
+                if (showChips && Array.isArray(d.accountIds) && d.accountIds.length > 0) {
+                    accountChips = d.accountIds.map((id) => {
+                        const meta = accountLabelById.get(id);
+                        return { id, label: meta?.label || id, title: meta?.title || id };
+                    });
+                }
+                return rows.renderChatResultRow(d, {
+                    accountChips,
+                    selecting,
+                    selected: isSelected(d.id),
                 });
-            }
-            return rows.renderChatResultRow(d, { accountChips, selecting: tab === 'attention' && isSelecting(), selected: isSelected(d.id) });
-        })
-        .join('');
+            })
+            .join('');
+        list.insertAdjacentHTML('beforeend', html);
+        if (start + chunk.length < filtered.length) {
+            const next = document.createElement('div');
+            next.dataset.dialogsSentinel = '1';
+            next.setAttribute('aria-hidden', 'true');
+            list.append(next);
+            _dialogsSentinelObserver = new IntersectionObserver(
+                (entries) => {
+                    if (entries.some((e) => e.isIntersecting)) renderChunk();
+                },
+                { rootMargin: '1200px' },
+            );
+            _dialogsSentinelObserver.observe(next);
+        }
+        return true;
+    };
+    renderChunk();
     // Row taps open the chat's details page; the switch and Backfill…
     // act in place (one delegated listener, wired once).
     rows.wireChatResultRows(list, {

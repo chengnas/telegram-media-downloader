@@ -1,8 +1,11 @@
 package download
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -115,8 +118,14 @@ func TestWrongSizeAndCancellationCannotPublish(t *testing.T) {
 				t.Error("failed identity cannot be retried")
 			}
 			files, err := os.ReadDir(dir)
-			if err != nil || len(files) != 0 {
-				t.Fatalf("file residue=%d %v", len(files), err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The final file must never appear, but the .part file is
+			// deliberately kept so the next attempt resumes from the
+			// bytes written so far.
+			if len(files) != 1 || files[0].Name() != ".tgdl-media.bin.part" {
+				t.Fatalf("file residue=%v %v", files, err)
 			}
 		})
 	}
@@ -198,5 +207,148 @@ func TestRootedDownloadCannotBeRedirectedDuringTransfer(t *testing.T) {
 	files, err := os.ReadDir(outside)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("outside changed: %v error=%v", files, err)
+	}
+}
+
+// resumeClient writes data from the requested offset and fails its first
+// full download after failAfter bytes.
+type resumeClient struct {
+	data      []byte
+	failAfter int
+	failed    bool
+	offsets   []int64
+}
+
+func (c *resumeClient) Download(ctx context.Context, id telegram.MediaIdentity, w io.Writer) error {
+	return c.writeFrom(ctx, 0, w)
+}
+
+func (c *resumeClient) DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error {
+	c.offsets = append(c.offsets, offset)
+	return c.writeFrom(ctx, offset, w)
+}
+
+func (c *resumeClient) writeFrom(_ context.Context, offset int64, w io.Writer) error {
+	if !c.failed && c.failAfter >= 0 && offset == 0 {
+		c.failed = true
+		if _, err := w.Write(c.data[:c.failAfter]); err != nil {
+			return err
+		}
+		return errors.New("connection reset")
+	}
+	_, err := w.Write(c.data[offset:])
+	return err
+}
+
+func TestFailedDownloadKeepsPartialFileForResume(t *testing.T) {
+	dir := t.TempDir()
+	client := &resumeClient{data: []byte("hello"), failAfter: 3}
+	m := NewManager(client, telegram.NewDedupIndex())
+	id := telegram.MediaIdentity{Kind: "document", ID: "77", Size: 5}
+	final := filepath.Join(dir, "media.bin")
+	if _, err := m.Download(context.Background(), id, final); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	part, err := os.ReadFile(filepath.Join(dir, ".tgdl-media.bin.part"))
+	if err != nil || string(part) != "hel" {
+		t.Fatalf("partial file = %q, %v", part, err)
+	}
+	if _, err := m.Download(context.Background(), id, final); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	got, err := os.ReadFile(final)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("resumed file = %q, %v", got, err)
+	}
+	if len(client.offsets) != 1 || client.offsets[0] != 3 {
+		t.Fatalf("resume offsets = %v", client.offsets)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".tgdl-media.bin.part")); !os.IsNotExist(err) {
+		t.Fatal("partial file survived publication")
+	}
+}
+
+func TestPartialFileDiscardedWhenClientCannotResume(t *testing.T) {
+	dir := t.TempDir()
+	attempts := 0
+	m := NewManager(clientFunc(func(_ context.Context, _ telegram.MediaIdentity, w io.Writer) error {
+		attempts++
+		if attempts == 1 {
+			if _, err := w.Write([]byte("hel")); err != nil {
+				return err
+			}
+			return errors.New("connection reset")
+		}
+		_, err := w.Write([]byte("hello"))
+		return err
+	}), telegram.NewDedupIndex())
+	id := telegram.MediaIdentity{Kind: "document", ID: "78", Size: 5}
+	final := filepath.Join(dir, "media.bin")
+	if _, err := m.Download(context.Background(), id, final); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	if _, err := m.Download(context.Background(), id, final); err != nil {
+		t.Fatalf("retry without resume support: %v", err)
+	}
+	got, err := os.ReadFile(final)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("retried file = %q, %v", got, err)
+	}
+}
+
+func TestCompletePartialFileSkipsDownload(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".tgdl-media.bin.part"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(clientFunc(func(_ context.Context, _ telegram.MediaIdentity, _ io.Writer) error {
+		return errors.New("network must not be used")
+	}), telegram.NewDedupIndex())
+	id := telegram.MediaIdentity{Kind: "document", ID: "79", Size: 5}
+	if _, err := m.Download(context.Background(), id, filepath.Join(dir, "media.bin")); err != nil {
+		t.Fatalf("complete partial: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "media.bin"))
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("published file = %q, %v", got, err)
+	}
+}
+
+// hashingResumeClient records the hash of the whole file across a resume:
+// the retained prefix goes through HashPrefix, the suffix through DownloadFrom.
+type hashingResumeClient struct {
+	*resumeClient
+	digest hash.Hash
+}
+
+func (c *hashingResumeClient) HashPrefix(r io.Reader) error {
+	_, err := io.Copy(c.digest, r)
+	return err
+}
+
+func (c *hashingResumeClient) DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error {
+	return c.resumeClient.DownloadFrom(ctx, id, offset, io.MultiWriter(w, c.digest))
+}
+
+func TestResumeHashesRetainedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	shared := &resumeClient{data: []byte("hello"), failAfter: 3}
+	// Production retries with a fresh manager and digest per attempt (the
+	// library creates both per ingest); only the .part file survives.
+	first := &hashingResumeClient{resumeClient: shared, digest: sha256.New()}
+	m := NewManager(first, telegram.NewDedupIndex())
+	id := telegram.MediaIdentity{Kind: "document", ID: "80", Size: 5}
+	final := filepath.Join(dir, "media.bin")
+	if _, err := m.Download(context.Background(), id, final); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	second := &hashingResumeClient{resumeClient: shared, digest: sha256.New()}
+	m = NewManager(second, telegram.NewDedupIndex())
+	if _, err := m.Download(context.Background(), id, final); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	want := sha256.Sum256([]byte("hello"))
+	if got := second.digest.Sum(nil); !bytes.Equal(got, want[:]) {
+		t.Fatalf("digest = %x, want %x", got, want)
 	}
 }

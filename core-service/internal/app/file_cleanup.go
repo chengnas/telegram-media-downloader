@@ -100,6 +100,9 @@ func (a *App) deleteByWhere(r *http.Request, where string, args ...any) (int64, 
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	if count > 0 {
+		a.invalidateCatalogBytes()
+	}
 	return count, errors.Join(a.drainFileCleanup(r.Context()), a.library.CleanDerived(r.Context()))
 }
 

@@ -82,8 +82,9 @@ type partFetcher interface {
 // requests in flight. size is the size Telegram reported; parts past a short
 // one are dropped and a file longer than reported is read on to its end, so a
 // wrong size cannot truncate or pad the output. At most threads parts are
-// held in memory.
-func fetchParallel(ctx context.Context, api partFetcher, loc tg.InputFileLocationClass, size int64, threads int, w io.Writer) error {
+// held in memory. startOffset resumes a transfer: parts before it are never
+// requested, and the leading bytes of the first requested part are dropped.
+func fetchParallel(ctx context.Context, api partFetcher, loc tg.InputFileLocationClass, size int64, threads int, w io.Writer, startOffset int64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -92,8 +93,10 @@ func fetchParallel(ctx context.Context, api partFetcher, loc tg.InputFileLocatio
 		err   error
 	}
 	parts := int((size + downloadPartSize - 1) / downloadPartSize)
+	firstPart := int(startOffset / downloadPartSize)
+	skip := startOffset % downloadPartSize
 	results := make(chan result, threads)
-	next, inflight := 0, 0
+	next, inflight := firstPart, 0
 	launch := func() {
 		index := next
 		next++
@@ -104,7 +107,7 @@ func fetchParallel(ctx context.Context, api partFetcher, loc tg.InputFileLocatio
 		}()
 	}
 	pending := map[int][]byte{}
-	written, last := 0, downloadPartSize
+	written, last := firstPart, downloadPartSize
 	var failure error
 	for {
 		for failure == nil && next < parts && next-written < threads {
@@ -130,13 +133,19 @@ func fetchParallel(ctx context.Context, api partFetcher, loc tg.InputFileLocatio
 				break
 			}
 			delete(pending, written)
+			// last tracks the full part length (before the resume skip),
+			// so a short part still ends the file.
+			full := len(data)
+			if written == firstPart && skip > 0 {
+				data = data[skip:]
+			}
 			if _, err := w.Write(data); err != nil {
 				failure = err
 				cancel()
 				break
 			}
 			written++
-			if last = len(data); last < downloadPartSize {
+			if last = full; last < downloadPartSize {
 				parts = written
 			}
 		}

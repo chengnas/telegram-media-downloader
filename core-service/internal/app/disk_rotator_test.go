@@ -2,11 +2,72 @@ package app
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/botnick/telegram-media-downloader/core-service/internal/auth"
 )
+
+func TestParseDiskSizeErr(t *testing.T) {
+	for _, in := range []any{"ten GB", "5 PB", "1e3", "-5GB", float64(-1), true, "10 XB", "GB"} {
+		if _, err := parseDiskSizeErr(in); err == nil {
+			t.Errorf("parseDiskSizeErr(%v) = nil error", in)
+		}
+	}
+	for _, in := range []any{nil, "", "0", "0B", "10 GB", float64(0), float64(1234)} {
+		if _, err := parseDiskSizeErr(in); err != nil {
+			t.Errorf("parseDiskSizeErr(%v) = %v", in, err)
+		}
+	}
+}
+
+func TestConfigSaveRejectsInvalidMaxTotalSize(t *testing.T) {
+	a, _ := socketTestApp(t)
+	token := socketToken(t, a, "admin", time.Hour)
+	sess, err := a.sessions.Validate(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(body string) int {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/config", strings.NewReader(body)).WithContext(auth.WithSession(context.Background(), sess))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.handleAPIConfigSave(w, r)
+		return w.Code
+	}
+	if code := save(`{"diskManagement":{"maxTotalSize":"ten GB"}}`); code != 400 {
+		t.Fatalf("invalid cap saved: %d", code)
+	}
+	if code := save(`{"diskManagement":{"maxTotalSize":"50 GB"}}`); code != 200 {
+		t.Fatalf("valid cap rejected: %d", code)
+	}
+	cfg, err := a.config.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dm, _ := cfg["diskManagement"].(map[string]any); dm["maxTotalSize"] != "50 GB" {
+		t.Fatalf("saved cap = %v", dm["maxTotalSize"])
+	}
+	// A legacy invalid value already in the store stays off and is
+	// reported by the status endpoint instead of failing the boot.
+	cfg["diskManagement"] = map[string]any{"enabled": true, "maxTotalSize": "ten GB"}
+	if err := a.config.Save(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.handleDiskRotatorStatus(w, httptest.NewRequest("GET", "/api/maintenance/disk-rotator/status", nil))
+	if w.Code != 200 {
+		t.Fatalf("status: %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "configError") || strings.Contains(w.Body.String(), `"configError":null`) {
+		t.Fatalf("status does not report the invalid cap: %s", w.Body.String())
+	}
+}
 
 func TestParseDiskSize(t *testing.T) {
 	for in, want := range map[any]int64{
@@ -152,16 +213,89 @@ func TestDiskRotatorDeletesOldestUnprotectedUntilUnderCap(t *testing.T) {
 	}
 }
 
-func TestDiskRotatorStopsAtMaxDeletesPerSweep(t *testing.T) {
+func TestDiskRotatorMaxDeletesIsHardCap(t *testing.T) {
 	a, _ := socketTestApp(t)
 	for id := 1; id <= 6; id++ {
 		rescueFile(t, a, "f"+string(rune('0'+id))+".bin")
 		rotationRow(t, a, id, 10-id, "f"+string(rune('0'+id))+".bin")
 	}
+	// 6 files x 4 bytes = 24, cap 1: maxDeletesPerSweep is a hard cap, so
+	// one sweep deletes at most the configured 4 and the rest converges
+	// on the next sweep (see TestDiskRotatorConvergesOverMultipleSweepsPastMaxDeletes).
 	setDiskRotation(t, a, true, "1B", map[string]any{"sweepBatch": float64(50), "maxDeletesPerSweep": float64(4)})
 	res, _, err := a.sweepDiskRotator(context.Background())
-	if err != nil || res.Deleted != 4 || rowCount(t, a, "1") != 2 || rowCount(t, a, "id IN (5,6)") != 2 {
-		t.Fatalf("budgeted sweep %+v %v", res, err)
+	if err != nil || res.Deleted != 4 || res.After != 8 || rowCount(t, a, "1") != 2 {
+		t.Fatalf("capped sweep %+v %v", res, err)
+	}
+}
+
+func TestDiskRotatorSmallOverageDeletesOnlyWhatIsNeeded(t *testing.T) {
+	a, _ := socketTestApp(t)
+	for id := 1; id <= 6; id++ {
+		rescueFile(t, a, "f"+string(rune('0'+id))+".bin")
+		rotationRow(t, a, id, 10-id, "f"+string(rune('0'+id))+".bin")
+	}
+	// 24 bytes against a 20-byte cap: one 4-byte file is enough.
+	setDiskRotation(t, a, true, "20B", map[string]any{"sweepBatch": float64(50), "maxDeletesPerSweep": float64(4)})
+	res, _, err := a.sweepDiskRotator(context.Background())
+	if err != nil || res.Deleted != 1 || res.After != 20 || rowCount(t, a, "1") != 5 {
+		t.Fatalf("small-overage sweep %+v %v", res, err)
+	}
+}
+
+func TestDiskRotatorStalledAfterTwoEmptySweeps(t *testing.T) {
+	a, _ := socketTestApp(t)
+	ctx := context.Background()
+	for id := 1; id <= 2; id++ {
+		rescueFile(t, a, "p"+string(rune('0'+id))+".bin")
+		rotationRow(t, a, id, 10-id, "p"+string(rune('0'+id))+".bin")
+	}
+	if _, err := a.db.Writer.Exec(`UPDATE downloads SET pinned=1`); err != nil {
+		t.Fatal(err)
+	}
+	client := a.hub.Add("admin")
+	defer a.hub.Remove(client)
+	setDiskRotation(t, a, true, "1B", nil)
+	drainEvents := func() []string {
+		var kinds []string
+		for len(client.Events()) > 0 {
+			for _, e := range (<-client.Events()).Frames() {
+				kinds = append(kinds, e.Type)
+			}
+		}
+		return kinds
+	}
+	if res, _, err := a.sweepDiskRotator(ctx); err != nil || res.Deleted != 0 {
+		t.Fatalf("first sweep %+v %v", res, err)
+	}
+	if a.diskRotatorStalled {
+		t.Fatal("stalled after one empty sweep")
+	}
+	if kinds := drainEvents(); len(kinds) != 0 {
+		t.Fatalf("events after first sweep: %v", kinds)
+	}
+	if res, _, err := a.sweepDiskRotator(ctx); err != nil || res.Deleted != 0 {
+		t.Fatalf("second sweep %+v %v", res, err)
+	}
+	if !a.diskRotatorStalled || a.diskRotatorStalledSweeps != 2 {
+		t.Fatalf("stalled=%v sweeps=%d", a.diskRotatorStalled, a.diskRotatorStalledSweeps)
+	}
+	found := false
+	for _, kind := range drainEvents() {
+		if kind == "disk_rotator_stalled" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no disk_rotator_stalled event on the second empty sweep")
+	}
+	// Back under the cap: the stall clears.
+	setDiskRotation(t, a, true, "100B", nil)
+	if _, _, err := a.sweepDiskRotator(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if a.diskRotatorStalled || a.diskRotatorStalledSweeps != 0 {
+		t.Fatalf("stall not cleared: %v %d", a.diskRotatorStalled, a.diskRotatorStalledSweeps)
 	}
 }
 
@@ -191,5 +325,80 @@ func TestDiskRotatorLoopAppliesSettingsChange(t *testing.T) {
 			t.Fatal("enabling rotation did not trigger a sweep")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDiskRotatorConvergesOverMultipleSweepsPastMaxDeletes(t *testing.T) {
+	a, _ := socketTestApp(t)
+	ctx := context.Background()
+	// 6000 distinct 4-byte files, oldest first, in a single statement.
+	if _, err := a.db.Writer.Exec(`INSERT INTO downloads(id,group_id,message_id,file_path,file_size,created_at)
+		SELECT x,'legacy',x,'bulk'||x||'.bin',4,datetime('now','-'||x||' seconds')
+		FROM (WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<6000) SELECT x FROM cnt)`); err != nil {
+		t.Fatal(err)
+	}
+	setDiskRotation(t, a, true, "1B", nil) // defaults: batch 50, max 5000/sweep
+	first, active, err := a.sweepDiskRotator(ctx)
+	if err != nil || !active || first.Deleted != 5000 || rowCount(t, a, "1") != 1000 {
+		t.Fatalf("first sweep %+v active=%v rows=%d %v", first, active, rowCount(t, a, "1"), err)
+	}
+	second, _, err := a.sweepDiskRotator(ctx)
+	if err != nil || second.Deleted != 1000 || rowCount(t, a, "1") != 0 || second.After != 0 {
+		t.Fatalf("second sweep %+v rows=%d %v", second, rowCount(t, a, "1"), err)
+	}
+}
+
+func TestDiskRotatorKeepsEverythingWhenAllRowsAreProtected(t *testing.T) {
+	a, _ := socketTestApp(t)
+	for id := 1; id <= 3; id++ {
+		rescueFile(t, a, "p"+string(rune('0'+id))+".bin")
+		rotationRow(t, a, id, 10-id, "p"+string(rune('0'+id))+".bin")
+	}
+	if _, err := a.db.Writer.Exec(`UPDATE downloads SET pinned=1 WHERE id IN (1,2); UPDATE downloads SET rescued_at=1 WHERE id=3;
+		INSERT INTO tgdl_ingest_files(path,item,generation) VALUES('p1.bin','{}',1)`); err != nil {
+		t.Fatal(err)
+	}
+	setDiskRotation(t, a, true, "1B", nil)
+	res, active, err := a.sweepDiskRotator(context.Background())
+	if err != nil || !active || res.Deleted != 0 || res.Before != res.After || rowCount(t, a, "1") != 3 {
+		t.Fatalf("protected sweep %+v active=%v %v", res, active, err)
+	}
+}
+
+func TestDiskRotatorIgnoresUnparsableCap(t *testing.T) {
+	a, _ := socketTestApp(t)
+	rescueFile(t, a, "old.bin")
+	rotationRow(t, a, 1, 10, "old.bin")
+	setDiskRotation(t, a, true, "not-a-size", nil)
+	res, active, err := a.sweepDiskRotator(context.Background())
+	if err != nil || active || res.Deleted != 0 || rowCount(t, a, "1") != 1 {
+		t.Fatalf("unparsable cap sweep %+v active=%v %v", res, active, err)
+	}
+}
+
+func TestDiskRotatorDropsCrossDiskRowsWithoutTouchingTheirFiles(t *testing.T) {
+	a, _ := socketTestApp(t)
+	// Another disk: an absolute path outside the downloads root, as with
+	// TGDL_DOWNLOADS_DIR on a second mount.
+	otherDisk := t.TempDir()
+	outside := filepath.Join(otherDisk, "media", "movie.bin")
+	if err := os.MkdirAll(filepath.Dir(outside), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotationRow(t, a, 1, 10, outside)
+	rotationRow(t, a, 2, 1, "newest.bin")
+	rescueFile(t, a, "newest.bin")
+	// Both rows are 4 bytes; a 4-byte cap drops only the oldest (cross-disk)
+	// row and leaves the local one under the cap.
+	setDiskRotation(t, a, true, "4B", nil)
+	res, _, err := a.sweepDiskRotator(context.Background())
+	if err != nil || res.Deleted != 1 || rowCount(t, a, "id=1") != 0 || rowCount(t, a, "id=2") != 1 {
+		t.Fatalf("cross-disk sweep %+v %v", res, err)
+	}
+	if !exists(outside) {
+		t.Fatal("rotation deleted a file on the other disk; only its catalog row may go")
 	}
 }

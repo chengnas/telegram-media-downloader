@@ -1115,66 +1115,116 @@ func (s *facesService) peek() (int64, bool) {
 
 // qualityBackfill re-detects downloads whose faces lack quality_score and
 // copies the score of the best-overlapping detection (IoU > 0.3).
+// Candidates are fetched in keyset pages (100/page) with their file path
+// joined in, and quality writes flush in one transaction per 100 updates
+// instead of one UPDATE per face.
 func (s *facesService) qualityBackfill(ctx context.Context, progress func(map[string]any)) (map[string]any, error) {
-	rows, err := s.app.db.Reader.QueryContext(ctx, `SELECT DISTINCT download_id FROM faces WHERE quality_score IS NULL ORDER BY download_id`)
-	if err != nil {
+	var total int
+	if err := s.app.db.Reader.QueryRowContext(ctx, `SELECT COUNT(DISTINCT download_id) FROM faces WHERE quality_score IS NULL`).Scan(&total); err != nil {
 		return nil, err
 	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+	processed, updated, failed := 0, 0, 0
+	defaults := facesDetectParams{MinScore: facesDefaultMinScore, MinBoxPx: facesDefaultMinBoxPx, ARRange: [2]float64{0.5, 2.0}}
+	pending := make([]qualityUpdate, 0, 100)
+	flush := func() (int, error) {
+		if len(pending) == 0 {
+			return 0, nil
+		}
+		batch := pending
+		pending = pending[:0]
+		if err := s.writeQuality(ctx, batch); err != nil {
+			return len(batch), err
+		}
+		return len(batch), nil
+	}
+	lastID := int64(0)
+backfill:
+	for ctx.Err() == nil {
+		rows, err := s.app.db.Reader.QueryContext(ctx, `SELECT DISTINCT f.download_id, d.file_path FROM faces f LEFT JOIN downloads d ON d.id = f.download_id WHERE f.quality_score IS NULL AND f.download_id > ? ORDER BY f.download_id LIMIT 100`, lastID)
+		if err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	processed, updated, failed, total := 0, 0, 0, len(ids)
-	defaults := facesDetectParams{MinScore: facesDefaultMinScore, MinBoxPx: facesDefaultMinBoxPx, ARRange: [2]float64{0.5, 2.0}}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			break
+		type candidate struct {
+			id   int64
+			path sql.NullString
 		}
-		var stored sql.NullString
-		_ = s.app.db.Reader.QueryRowContext(ctx, `SELECT file_path FROM downloads WHERE id = ?`, id).Scan(&stored)
-		abs := s.app.resolveMedia(stored.String)
-		switch {
-		case !stored.Valid || stored.String == "":
-		case abs == "":
-			failed++
-		default:
-			out, err := s.client.DetectBatch(ctx, []string{abs}, defaults, 0, s.logf)
-			if err != nil {
-				if ctx.Err() == nil && isFacesUnavailable(err) {
-					return nil, err
-				}
-				break
-			}
-			n, err := s.applyQuality(ctx, id, out[0].faces)
-			if err != nil {
+		page := make([]candidate, 0, 100)
+		for rows.Next() {
+			var c candidate
+			if err := rows.Scan(&c.id, &c.path); err != nil {
+				rows.Close()
 				return nil, err
 			}
-			updated += n
+			page = append(page, c)
 		}
-		processed++
-		if processed%20 == 0 || processed == total {
-			progress(map[string]any{"processed": processed, "total": total, "updated": updated, "errors": failed})
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
+		if len(page) == 0 {
+			break
+		}
+		for _, c := range page {
+			lastID = c.id
+			if ctx.Err() != nil {
+				break backfill
+			}
+			abs := s.app.resolveMedia(c.path.String)
+			switch {
+			case !c.path.Valid || c.path.String == "":
+			case abs == "":
+				failed++
+			default:
+				out, err := s.client.DetectBatch(ctx, []string{abs}, defaults, 0, s.logf)
+				if err != nil {
+					if ctx.Err() == nil && isFacesUnavailable(err) {
+						return nil, err
+					}
+					break
+				}
+				updates, err := s.matchQuality(ctx, c.id, out[0].faces)
+				if err != nil {
+					return nil, err
+				}
+				pending = append(pending, updates...)
+				if len(pending) >= 100 {
+					if n, err := flush(); err != nil {
+						return nil, err
+					} else {
+						updated += n
+					}
+				}
+			}
+			processed++
+			if processed%20 == 0 || processed == total {
+				progress(map[string]any{"processed": processed, "total": total, "updated": updated, "errors": failed})
+			}
+		}
+	}
+	if n, err := flush(); err != nil {
+		return nil, err
+	} else {
+		updated += n
 	}
 	return map[string]any{"processed": processed, "total": total, "updated": updated, "errors": failed}, nil
 }
 
-func (s *facesService) applyQuality(ctx context.Context, downloadID int64, detected []detectedFace) (int, error) {
+// qualityUpdate is one quality_score write for a face.
+type qualityUpdate struct {
+	faceID  int64
+	quality any
+}
+
+// matchQuality scores the un-scored faces of one download against its
+// detection boxes and returns the writes to apply. It does no I/O itself
+// beyond the read, so the caller can batch writes across downloads.
+func (s *facesService) matchQuality(ctx context.Context, downloadID int64, detected []detectedFace) ([]qualityUpdate, error) {
 	if len(detected) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	rows, err := s.app.db.Reader.QueryContext(ctx, `SELECT id, x, y, w, h FROM faces WHERE download_id = ? AND quality_score IS NULL`, downloadID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	type box struct {
 		id         int64
@@ -1185,12 +1235,12 @@ func (s *facesService) applyQuality(ctx context.Context, downloadID int64, detec
 		var b box
 		if err := rows.Scan(&b.id, &b.x, &b.y, &b.w, &b.h); err != nil {
 			rows.Close()
-			return 0, err
+			return nil, err
 		}
 		stored = append(stored, b)
 	}
 	rows.Close()
-	updated := 0
+	updates := make([]qualityUpdate, 0, len(stored))
 	for _, sf := range stored {
 		bestIoU := 0.0
 		var bestQ any
@@ -1208,13 +1258,30 @@ func (s *facesService) applyQuality(ctx context.Context, downloadID int64, detec
 			}
 		}
 		if bestQ != nil {
-			if _, err := s.app.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE faces SET quality_score = ? WHERE id = ?`, bestQ, sf.id); err != nil {
-				return updated, err
-			}
-			updated++
+			updates = append(updates, qualityUpdate{sf.id, bestQ})
 		}
 	}
-	return updated, nil
+	return updates, nil
+}
+
+// writeQuality applies quality_score updates in a single transaction.
+func (s *facesService) writeQuality(ctx context.Context, updates []qualityUpdate) error {
+	tx, err := s.app.db.Writer.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE faces SET quality_score = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range updates {
+		if _, err := stmt.ExecContext(ctx, u.quality, u.faceID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---- Job tracker (src/core/job-tracker.js) -------------------------------

@@ -248,6 +248,12 @@ type MediaDownloader interface {
 	DownloadMedia(context.Context, Attachment, io.Writer) error
 }
 
+// MediaDownloaderOffset is optionally implemented by a MediaDownloader that
+// can resume a transfer from a byte offset.
+type MediaDownloaderOffset interface {
+	DownloadMediaFrom(ctx context.Context, a Attachment, offset int64, w io.Writer) error
+}
+
 // AttachmentClient binds one fresh file reference to its stable identity.
 // Library dedup decides whether this transport is needed at all.
 type AttachmentClient struct {
@@ -265,9 +271,38 @@ func (c AttachmentClient) Download(ctx context.Context, id MediaIdentity, w io.W
 	return c.Source.DownloadMedia(ctx, c.Media, w)
 }
 
+// DownloadFrom resumes a transfer from offset. The transport must support
+// it; otherwise the manager falls back to a full re-download.
+func (c AttachmentClient) DownloadFrom(ctx context.Context, id MediaIdentity, offset int64, w io.Writer) error {
+	if c.Source == nil {
+		return errors.New("Telegram media transport unavailable")
+	}
+	if id.Key() != c.Media.Identity.Key() {
+		return errors.New("Telegram attachment identity mismatch")
+	}
+	oc, ok := c.Source.(MediaDownloaderOffset)
+	if !ok {
+		return errors.New("Telegram media transport does not support resuming")
+	}
+	return oc.DownloadMediaFrom(ctx, c.Media, offset, w)
+}
+
 func (c *GotdClient) DownloadMedia(ctx context.Context, a Attachment, w io.Writer) error {
+	return c.downloadMediaFrom(ctx, a, 0, w)
+}
+
+// DownloadMediaFrom resumes a download from offset, fetching only the
+// remaining bytes.
+func (c *GotdClient) DownloadMediaFrom(ctx context.Context, a Attachment, offset int64, w io.Writer) error {
+	return c.downloadMediaFrom(ctx, a, offset, w)
+}
+
+func (c *GotdClient) downloadMediaFrom(ctx context.Context, a Attachment, offset int64, w io.Writer) error {
 	if c == nil || c.client == nil || a.Location == nil || a.DC <= 0 {
 		return errors.New("invalid Telegram download request")
+	}
+	if offset < 0 || offset > a.Identity.Size {
+		return errors.New("invalid Telegram download offset")
 	}
 	// Per-chunk verification is opt-in (TGDL_VERIFY_CHUNKS=1): it makes the
 	// library request 128 KiB hash-sized parts instead of 1 MiB ones, and
@@ -282,7 +317,10 @@ func (c *GotdClient) DownloadMedia(ctx context.Context, a Attachment, w io.Write
 	key, chat := a.Identity.Key(), "chat:"+a.GroupID
 	_, plainFile := c.unverified.Load(key)
 	_, plainChat := c.unverified.Load(chat)
-	verify := verifyChunks && !plainFile && !plainChat
+	// A resumed range is never verified: per-chunk verification covers a
+	// download from offset 0, and the retained prefix was already written
+	// without it.
+	verify := offset == 0 && verifyChunks && !plainFile && !plainChat
 	tuned := c.threads != nil && c.guard != nil && !verify && a.Identity.Size > downloadPartSize
 	// Several parts of one file at once; a FLOOD_WAIT meanwhile halves the
 	// account's threads for its next files.
@@ -290,7 +328,7 @@ func (c *GotdClient) DownloadMedia(ctx context.Context, a Attachment, w io.Write
 	if tuned {
 		threads, floods = c.threads.threads(), c.guard.floods.Load()
 	}
-	err := downloadMedia(ctx, guardedClient{c.client, c}, a, w, verify, threads)
+	err := downloadMedia(ctx, guardedClient{c.client, c}, a, w, verify, threads, offset)
 	if tuned {
 		if flooded := c.guard.floods.Load() != floods; flooded || err == nil {
 			c.threads.record(flooded)
@@ -421,9 +459,10 @@ type downloadClient interface {
 	DC(context.Context, int, int64) (gotd.CloseInvoker, error)
 }
 
-// downloadMedia writes the attachment to w. Without per-chunk verification, a
-// file of more than one part is fetched with up to threads parts in flight.
-func downloadMedia(ctx context.Context, client downloadClient, a Attachment, w io.Writer, verify bool, threads int) error {
+// downloadMedia writes the attachment to w, starting at offset (0 for a
+// fresh download). Without per-chunk verification, a file of more than one
+// part is fetched with up to threads parts in flight.
+func downloadMedia(ctx context.Context, client downloadClient, a Attachment, w io.Writer, verify bool, threads int, offset int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -442,10 +481,10 @@ func downloadMedia(ctx context.Context, client downloadClient, a Attachment, w i
 	}
 	defer pool.Close()
 	if !verify && threads > 1 && a.Identity.Size > downloadPartSize {
-		return fetchParallel(ctx, tg.NewClient(pool), a.Location, a.Identity.Size, threads, w)
+		return fetchParallel(ctx, tg.NewClient(pool), a.Location, a.Identity.Size, threads, w, offset)
 	}
 	if !verify {
-		_, err = downloader.NewDownloader().WithPartSize(downloadPartSize).Download(tg.NewClient(pool), a.Location).Stream(ctx, w)
+		_, err = downloader.NewDownloader().WithPartSize(downloadPartSize).Download(tg.NewClient(pool), a.Location).WithOffset(offset).Stream(ctx, w)
 		return err
 	}
 	// When the refusal comes before any byte was written, fall back at once;

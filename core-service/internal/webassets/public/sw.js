@@ -13,10 +13,14 @@
  *     after a deploy without waiting for every tab to close.
  */
 
-// Bump on every meaningful release. The activate handler clears any cache
-// whose key doesn't match the current pair, so old shell + asset caches
-// get evicted automatically when this string changes.
-const VERSION = 'v312000-backup-zh2';
+// Version injected at serve time by core-service/internal/app/static.go,
+// which replaces __TGDL_ASSET_REVISION__ with
+// <AppVersion>-<assetRevision> — the same single revision stamped onto
+// every ?v= asset URL. The 'dev' fallback only applies when the file is
+// served outside tgdl-server (e.g. a static dev server), where no
+// rewrite happens. Do not hand-edit a version string here.
+const _REVISION = '__TGDL_ASSET_REVISION__';
+const VERSION = 'v' + (_REVISION.startsWith('__TGDL_') ? 'dev' : _REVISION);
 const SHELL_CACHE = `tgdl-shell-${VERSION}`;
 const ASSET_CACHE = `tgdl-assets-${VERSION}`;
 
@@ -33,6 +37,9 @@ const SHELL_URLS = [
     '/icons/icon-512-maskable.png',
     '/locales/en.json',
     '/locales/th.json',
+    '/locales/zh-CN.json',
+    '/locales/id.json',
+    '/css/tailwind.css',
 ];
 
 // Paths that must NEVER be intercepted by the SW. These either need fresh

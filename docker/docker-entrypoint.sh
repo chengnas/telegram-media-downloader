@@ -15,12 +15,20 @@ if [ "$(id -u)" = "0" ]; then
             /app/data/logs \
             /app/data/sessions \
             /app/data/backups
-        chown -R node:node /app/data 2>/dev/null || true
-        chmod -R u+rwX,g+rwX,o+rX /app/data 2>/dev/null || true
+        # A recursive chown/chmod on every start rewrites a whole library's
+        # metadata (minutes on a slow NAS mount). Repair ownership only when
+        # it is actually wrong — e.g. Docker created the bind mount as root
+        # on first `compose up` — and leave a correctly owned tree alone.
+        if [ "$(stat -c '%u:%g' /app/data 2>/dev/null || echo '')" != "1000:1000" ]; then
+            chown -R node:node /app/data 2>/dev/null || true
+            chmod -R u+rwX,g+rwX,o+rX /app/data 2>/dev/null || true
+        fi
         if [ -n "${TGDL_DOWNLOADS_DIR:-}" ]; then
             mkdir -p "${TGDL_DOWNLOADS_DIR}"
-            chown node:node "${TGDL_DOWNLOADS_DIR}" 2>/dev/null || true
-            chmod u+rwX,g+rwX,o+rX "${TGDL_DOWNLOADS_DIR}" 2>/dev/null || true
+            if [ "$(stat -c '%u:%g' "${TGDL_DOWNLOADS_DIR}" 2>/dev/null || echo '')" != "1000:1000" ]; then
+                chown node:node "${TGDL_DOWNLOADS_DIR}" 2>/dev/null || true
+                chmod u+rwX,g+rwX,o+rX "${TGDL_DOWNLOADS_DIR}" 2>/dev/null || true
+            fi
         fi
     fi
 

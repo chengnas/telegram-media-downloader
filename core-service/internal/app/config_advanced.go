@@ -56,6 +56,14 @@ func sanitizeAdvancedConfig(a map[string]any) {
 	dr := configBlock(a, "diskRotator")
 	dr["sweepBatch"] = clampConfigInt(dr["sweepBatch"], 1, 1000, 50)
 	dr["maxDeletesPerSweep"] = clampConfigInt(dr["maxDeletesPerSweep"], 1, 100000, 5000)
+	// Audit trails are diagnostic logs, like processing history (30 days):
+	// forward-queue, cluster and MCP audit rows older than retentionDays
+	// are pruned by the audit pruner. The message archive is a deliberate
+	// long-term store, so chatMessagesRetentionDays is 0 (keep forever)
+	// unless an operator opts in.
+	au := configBlock(a, "audit")
+	au["retentionDays"] = clampConfigInt(au["retentionDays"], 1, 3650, 30)
+	au["chatMessagesRetentionDays"] = clampConfigInt(au["chatMessagesRetentionDays"], 0, 3650, 0)
 	it := configBlock(a, "integrity")
 	it["intervalMin"] = clampConfigInt(it["intervalMin"], 1, 10080, 60)
 	it["batchSize"] = clampConfigInt(it["batchSize"], 1, 1024, 64)

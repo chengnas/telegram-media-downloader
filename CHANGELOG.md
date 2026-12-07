@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
+- **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
+- **A real health check.** `GET /health` now checks the database (`PRAGMA quick_check`), the engine and the downloads directory, and returns 503 when any of them fails, so the Docker healthcheck turns unhealthy instead of reporting ok.
+- **Backup destinations overview.** `GET /api/backup/destinations/overview` returns every destination with its status in one request, replacing one request per destination.
+- **Size-limit exemption status.** `GET /api/config/size-limit-exemptions` reports each exempt chat with its name, whether it is still known, and where it migrated to.
+- **Metrics.** New gauges: free disk space, library size, database and WAL size, files deleted by rotation, failed backup jobs in the last 24 h, and FloodWait-gated accounts. `/metrics` without a token only answers on loopback.
+- **Audit retention.** `advanced.audit.retentionDays` (default 30) prunes the audit tables on a schedule. The message archive stays opt-in: it is only pruned when `chatMessagesRetentionDays` is set.
+### Changed
+- An unparsable `diskManagement.maxTotalSize` is now rejected with 400 when saved, instead of silently disabling rotation.
+- FloodWait waits are capped at 24 h of cumulative waiting per item; over-budget items fail and can be retried manually.
+- Idle engine and backup workers back off exponentially (1 s to 30 s) instead of polling every second.
+- The monitor no longer reloads and re-parses the whole config for every message; the parsed config and peer id are cached and invalidated on change.
+- The disk rotator raises a `disk_rotator_stalled` event when two sweeps in a row delete nothing while still over the cap; `maxDeletesPerSweep` stays a hard per-sweep cap.
+- WAL tuning: `cache_size`, `wal_autocheckpoint`, `journal_size_limit` and `auto_vacuum(INCREMENTAL)` are set, the pool checkpoints on close, and incremental vacuum runs after the daily snapshot when the freelist is large.
+- The exemption picker explains that only chats in the download list can be chosen, has a retry button when loading fails, and normalises non-string ids instead of dropping them.
+- The logs viewer loads the last 500 lines by default; the full 10,000-line tail is only fetched for a download. `GET /api/maintenance/logs/recent` now serves lines from a ring buffer instead of an empty list.
+- The dashboard is pinch-zoomable again (the viewport `user-scalable=no` restriction is removed).
+- Service worker cache version and locale cache-buster are derived from the app version plus a single `assetRevision`; the service worker now precaches the Simplified Chinese and Indonesian language packs and `tailwind.css`.
+- Docker: the runtime image digest and media package versions are pinned, `GOMEMLIMIT` defaults to about 75% of the memory limit, `stop_grace_period` is 25 s, and the entrypoint only fixes ownership when it is wrong.
+- Config: `config.example.json` is regenerated from the live defaults and invalid keys are removed; `CONFIGURATION.md` now documents the real `maxTotalSize` accounting, `sweepBatch` and oldest-first deletion.
+### Fixed
+- **A size-limit exemption now follows a basic group when it is upgraded to a supergroup.** The exemption is remapped to the new id (replacing, not appending the old one); unknown exemptions are reported as unknown instead of showing a bare number.
+- **Interrupted downloads resume.** A failed transfer keeps its `.part` file and resumes from the recorded offset instead of restarting from zero; a complete `.part` skips the network entirely.
+- The per-group gallery no longer accepts `limit=-1` (unbounded); it is capped at 500.
+- The backup settings translations are now complete in English, Thai and Indonesian as well as Simplified Chinese (74 keys were Chinese-only).
+- The bottom status bar no longer starts with a hard-coded Chinese label; it is localised and refreshes on language change.
+- Database errors in forward, processing history, update and seekbar paths are now logged instead of silently swallowed.
+- `RunMigrations` is split into recorded steps (`tgdl_schema_migrations`); `forwardToRoute` is split into direct / download-fallback / upload steps.
+### Performance
+- Remaining-space accounting is cached for 10 s and shared by the space endpoint, the stats push and the rotator, instead of being recomputed three times.
+- The disk rotator, rescue sweep, queue actions, hash dedup and metadata refresh are batched instead of one query per row; thumbnail, dedup, face-quality and faststart scans are keyset-paged with batched writes.
+- Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
+- The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
+- Language packs load in parallel and are cached per language.
+
 ## [3.12.0] — 2026-12-06
 Contributed by **[@chengnas](https://github.com/chengnas)** in #133. Thank you!
 ### Added

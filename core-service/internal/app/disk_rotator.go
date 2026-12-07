@@ -23,6 +23,13 @@ import (
 // under the cap, at most advanced.diskRotator.maxDeletesPerSweep per sweep,
 // advanced.diskRotator.sweepBatch rows per transaction.
 //
+// maxDeletesPerSweep stays a hard per-sweep cap: a large overage
+// converges over several sweeps instead of deleting everything at once.
+// When two consecutive sweeps delete
+// nothing while still over the cap (everything left is protected), the
+// rotator is stalled: a disk_rotator_stalled event is broadcast and the
+// status page flags it, instead of sweeping forever in silence.
+//
 // Never rotated: pinned rows, rescued rows (their source was deleted on
 // Telegram, so this copy is the only one), and rows whose file is still
 // being published by a download. Deleting a row goes through the durable
@@ -44,6 +51,11 @@ type diskRotatorSettings struct {
 	interval   time.Duration
 	batch      int
 	maxDeletes int
+	// configErr reports a diskManagement.maxTotalSize that was saved before
+	// validation existed (or written out of band): the value cannot be read,
+	// so rotation stays off instead of silently treating it as "no cap".
+	// Saving a new invalid value is rejected by handleAPIConfigSave.
+	configErr error
 }
 
 type diskRotatorResult struct {
@@ -58,29 +70,48 @@ var diskSizePattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*([KMGT]?B?)$`)
 // parseDiskSize reads "10 GB", "500MB", "1.5 TB" or a byte count (binary
 // units, as the settings page and 2.x use). Anything unparsable is 0, which
 // means no cap: the rotator never deletes on a value it cannot read.
+// Callers that accept a new value must use parseDiskSizeErr instead, so an
+// invalid cap is rejected at save time rather than silently disabling
+// rotation.
 func parseDiskSize(value any) int64 {
+	n, _ := parseDiskSizeErr(value)
+	return n
+}
+
+// parseDiskSizeErr is parseDiskSize with the failure kept. Empty, nil and
+// "0" mean "no cap" and are valid; any other value that does not parse is an
+// error the caller must surface instead of treating as 0.
+func parseDiskSizeErr(value any) (int64, error) {
 	switch v := value.(type) {
+	case nil:
+		return 0, nil
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > math.MaxInt64/2 {
-			return 0
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > math.MaxInt64/2 {
+			return 0, fmt.Errorf("invalid disk size %v: must be a non-negative number of bytes", v)
 		}
-		return int64(v)
+		return int64(v), nil
 	case string:
-		m := diskSizePattern.FindStringSubmatch(strings.TrimSpace(v))
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, nil
+		}
+		m := diskSizePattern.FindStringSubmatch(s)
 		if m == nil {
-			return 0
+			return 0, fmt.Errorf("invalid disk size %q: use a number with an optional KB/MB/GB/TB suffix, e.g. \"50 GB\"", v)
 		}
 		n, err := strconv.ParseFloat(m[1], 64)
 		if err != nil || n < 0 {
-			return 0
+			return 0, fmt.Errorf("invalid disk size %q: use a number with an optional KB/MB/GB/TB suffix, e.g. \"50 GB\"", v)
 		}
 		unit := strings.TrimSuffix(strings.ToUpper(m[2]), "B")
 		mult := map[string]float64{"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}[unit]
 		if bytes := n * mult; bytes < math.MaxInt64/2 {
-			return int64(bytes)
+			return int64(bytes), nil
 		}
+		return 0, fmt.Errorf("disk size %q is too large", v)
+	default:
+		return 0, fmt.Errorf("invalid disk size %v: must be a number or a size string like \"50 GB\"", value)
 	}
-	return 0
 }
 
 func diskRotatorConfig(cfg map[string]any) diskRotatorSettings {
@@ -90,12 +121,14 @@ func diskRotatorConfig(cfg map[string]any) diskRotatorSettings {
 	if minutes == 0 {
 		minutes = diskRotatorDefaultInterval
 	}
+	capBytes, configErr := parseDiskSizeErr(dm["maxTotalSize"])
 	return diskRotatorSettings{
 		enabled:    dm["enabled"] == true,
-		capBytes:   parseDiskSize(dm["maxTotalSize"]),
+		capBytes:   capBytes,
 		interval:   time.Duration(max(1, min(1440, minutes))) * time.Minute,
 		batch:      int(clampConfigInt(adv["sweepBatch"], 1, 1000, diskRotatorDefaultBatch)),
 		maxDeletes: int(clampConfigInt(adv["maxDeletesPerSweep"], 1, 100000, diskRotatorDefaultMax)),
+		configErr:  configErr,
 	}
 }
 
@@ -109,6 +142,35 @@ type rotatedRow struct {
 // sweepDiskRotator runs one pass. It returns ok=false when rotation is off
 // or no cap is configured. Passes never overlap.
 func (a *App) sweepDiskRotator(ctx context.Context) (diskRotatorResult, bool, error) {
+	result, active, err := a.sweepDiskRotatorPass(ctx)
+	if active && err == nil {
+		a.trackRotatorStall(result)
+	}
+	return result, active, err
+}
+
+// trackRotatorStall counts consecutive sweeps that deleted nothing while
+// still over the cap. The second one in a row broadcasts disk_rotator_stalled
+// once (the status page keeps flagging it until a sweep makes progress or
+// the total drops under the cap); any progress resets the count.
+func (a *App) trackRotatorStall(result diskRotatorResult) {
+	a.maintenanceMu.Lock()
+	if result.Deleted == 0 && result.After > result.CapBytes {
+		a.diskRotatorStalledSweeps++
+	} else {
+		a.diskRotatorStalledSweeps = 0
+	}
+	stalled := a.diskRotatorStalledSweeps >= 2
+	becameStalled := stalled && !a.diskRotatorStalled
+	a.diskRotatorStalled = stalled
+	sweeps := a.diskRotatorStalledSweeps
+	a.maintenanceMu.Unlock()
+	if becameStalled {
+		a.hub.Broadcast(ws.Event{Type: "disk_rotator_stalled", Flat: true, Payload: map[string]any{"before": result.Before, "after": result.After, "capBytes": result.CapBytes, "sweeps": sweeps}, Roles: []string{"admin"}})
+	}
+}
+
+func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool, error) {
 	a.diskRotatorMu.Lock()
 	defer a.diskRotatorMu.Unlock()
 	cfg, err := a.config.Load(ctx)
@@ -155,6 +217,10 @@ func (a *App) sweepDiskRotator(ctx context.Context) (diskRotatorResult, bool, er
 		}
 		a.hub.BroadcastBatch(events)
 	}
+	if result.Deleted > 0 {
+		// The sweep deleted rows: the cached total predates them.
+		a.invalidateCatalogBytes()
+	}
 	if result.After, err = a.catalogBytes(ctx); err != nil {
 		result.After = total
 	}
@@ -165,9 +231,35 @@ func (a *App) sweepDiskRotator(ctx context.Context) (diskRotatorResult, bool, er
 }
 
 func (a *App) catalogBytes(ctx context.Context) (int64, error) {
+	a.catalogCacheMu.Lock()
+	if a.catalogCacheValid && time.Since(a.catalogCacheAt) < catalogBytesTTL {
+		total := a.catalogCacheBytes
+		a.catalogCacheMu.Unlock()
+		return total, nil
+	}
+	a.catalogCacheMu.Unlock()
 	var total int64
 	err := a.db.Reader.QueryRowContext(ctx, catalogBytesQuery).Scan(&total)
-	return total, err
+	if err != nil {
+		return total, err
+	}
+	a.catalogCacheMu.Lock()
+	a.catalogCacheBytes, a.catalogCacheAt, a.catalogCacheValid = total, time.Now(), true
+	a.catalogCacheMu.Unlock()
+	return total, nil
+}
+
+// catalogBytesTTL bounds how stale the catalog total may be. Readers that
+// need a fresh value after a mutation call invalidateCatalogBytes first;
+// anything else (space endpoint, stats push) tolerates a few seconds.
+const catalogBytesTTL = 10 * time.Second
+
+// invalidateCatalogBytes drops the cached catalog total. Call it after any
+// mutation that changes it: download completion, row deletion, rotation.
+func (a *App) invalidateCatalogBytes() {
+	a.catalogCacheMu.Lock()
+	a.catalogCacheValid = false
+	a.catalogCacheMu.Unlock()
 }
 
 // catalogBytesQuery sums each stored file once. Rows for the same media
@@ -179,6 +271,11 @@ const catalogBytesQuery = `SELECT COALESCE(SUM(size),0) FROM (SELECT MAX(COALESC
 // rotateBatch deletes, in one writer transaction, the oldest eligible rows
 // until *total drops to capBytes or limit rows are gone. Selecting inside the
 // transaction means a pin or rescue that commits first always wins.
+//
+// Shared files are resolved with one GROUP BY over the candidates' paths
+// (not one EXISTS per row), and the row deletes and cleanup-outbox inserts
+// are single batched statements, so a sweep of N rows costs O(1) round
+// trips instead of O(N).
 func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, limit int) ([]rotatedRow, error) {
 	tx, err := a.db.Writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -206,8 +303,17 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
+	// Reference counts for the candidates' paths, in one query. The count
+	// includes the candidate rows themselves; each deletion below
+	// decrements it, so a file counts as shared until its last row is gone.
+	refs, err := batchPathRefs(ctx, tx, candidates)
+	if err != nil {
+		return nil, err
+	}
 	remaining := *total
 	var deleted []rotatedRow
+	var deleteIDs []int64
+	var cleanupPaths []string
 	for _, row := range candidates {
 		if remaining <= capBytes {
 			break
@@ -218,31 +324,84 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 		// Like 2.x, a path outside the downloads root (absolute or ../)
 		// loses only its row; its file is never touched.
 		if _, unsafe := mediaName(row.path.String); row.path.Valid && unsafe == nil {
-			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tgdl_file_cleanup(path) VALUES(?)`, row.path.String); err != nil {
-				return nil, err
-			}
+			cleanupPaths = append(cleanupPaths, row.path.String)
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM downloads WHERE id=?`, row.id); err != nil {
-			return nil, err
-		}
+		deleteIDs = append(deleteIDs, row.id)
 		// A row without a file frees nothing, and a file another row
 		// still uses stays on disk.
 		shared := !row.path.Valid || row.path.String == ""
 		if !shared {
-			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM downloads WHERE file_path=?)`, row.path.String).Scan(&shared); err != nil {
-				return nil, err
-			}
+			refs[row.path.String]--
+			shared = refs[row.path.String] > 0
 		}
 		if !shared {
 			remaining -= row.size
 		}
 		deleted = append(deleted, row)
 	}
+	if len(cleanupPaths) > 0 {
+		placeholders := make([]string, len(cleanupPaths))
+		args := make([]any, len(cleanupPaths))
+		for i, path := range cleanupPaths {
+			placeholders[i] = "(?)"
+			args[i] = path
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tgdl_file_cleanup(path) VALUES `+strings.Join(placeholders, ","), args...); err != nil {
+			return nil, err
+		}
+	}
+	if len(deleteIDs) > 0 {
+		placeholders := make([]string, len(deleteIDs))
+		args := make([]any, len(deleteIDs))
+		for i, id := range deleteIDs {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
 	*total = remaining
 	return deleted, nil
+}
+
+// batchPathRefs counts, for each distinct non-empty path in candidates, how
+// many downloads rows reference it.
+func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (map[string]int64, error) {
+	refs := map[string]int64{}
+	seen := map[string]bool{}
+	var paths []any
+	for _, row := range candidates {
+		if !row.path.Valid || row.path.String == "" || seen[row.path.String] {
+			continue
+		}
+		seen[row.path.String] = true
+		paths = append(paths, row.path.String)
+	}
+	if len(paths) == 0 {
+		return refs, nil
+	}
+	placeholders := make([]string, len(paths))
+	for i := range paths {
+		placeholders[i] = "?"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT file_path,COUNT(*) FROM downloads WHERE file_path IN (`+strings.Join(placeholders, ",")+`) GROUP BY file_path`, paths...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		var count int64
+		if err := rows.Scan(&path, &count); err != nil {
+			return nil, err
+		}
+		refs[path] = count
+	}
+	return refs, rows.Err()
 }
 
 // wakeDiskRotator applies a settings change: the next pass runs shortly.
@@ -291,10 +450,12 @@ func (a *App) recordDiskRotation(started time.Time, result diskRotatorResult, ac
 		status["error"] = err.Error()
 	}
 	a.maintenanceMu.Lock()
+	status["stalled"], status["stalledSweeps"] = a.diskRotatorStalled, a.diskRotatorStalledSweeps
 	if previous, ok := a.diskRotatorStatus["lastRotation"]; ok && result.Deleted == 0 {
 		status["lastRotation"] = previous
 	}
 	if result.Deleted > 0 {
+		a.diskRotationDeleted.Add(int64(result.Deleted))
 		status["lastRotation"] = map[string]any{"at": started.UnixMilli(), "deleted": result.Deleted, "before": result.Before, "after": result.After}
 	}
 	a.diskRotatorStatus = status
@@ -328,9 +489,17 @@ func (a *App) handleDiskRotatorStatus(w http.ResponseWriter, r *http.Request) {
 	a.maintenanceMu.Lock()
 	last := cloneConfigValue(a.diskRotatorStatus)
 	a.maintenanceMu.Unlock()
+	var configErr any
+	if set.configErr != nil {
+		configErr = set.configErr.Error()
+	}
+	a.maintenanceMu.Lock()
+	stalled, stalledSweeps := a.diskRotatorStalled, a.diskRotatorStalledSweeps
+	a.maintenanceMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled": set.enabled, "capBytes": set.capBytes, "totalBytes": total,
 		"intervalMin": int(set.interval / time.Minute), "sweepBatch": set.batch, "maxDeletesPerSweep": set.maxDeletes,
+		"configError": configErr, "stalled": stalled, "stalledSweeps": stalledSweeps,
 		"last": last,
 	})
 }

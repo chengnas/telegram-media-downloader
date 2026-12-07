@@ -69,41 +69,91 @@ function renderSizeExceptions(force = false) {
     if ([...select.options].some((option) => option.value === selected)) select.value = selected;
     select.disabled = !hasGroups;
     document.getElementById('size-exempt-add').disabled = !hasGroups;
+    // Surface the retry button only when the groups load actually failed
+    // — the select's placeholder text alone used to be the whole story.
+    document.getElementById('size-exempt-retry')?.classList.toggle('hidden', !_sizeGroupsFailed);
+}
+
+// (Re-)loads the download-list chats backing the size-exemption picker.
+// Extracted so the Retry button can re-run exactly the same load instead
+// of telling the user to reopen Settings.
+function _loadSizeExemptGroups() {
+    const load = ++_sizeGroupsLoad;
+    _sizeGroupsPending = true;
+    _sizeGroupsFailed = false;
+    renderSizeExceptions(true);
+    // Only chats configured for downloads can hit a size limit, so the
+    // list comes from the saved groups, not a Telegram dialog fetch.
+    const byId = new Map();
+    const add = (rows) => {
+        if (load !== _sizeGroupsLoad || !Array.isArray(rows)) return;
+        for (const group of rows) {
+            if (group?.id == null || String(group.id) === '') continue;
+            byId.set(String(group.id), group);
+        }
+        _sizeGroups = [...byId.values()];
+        renderSizeExceptions();
+    };
+    Promise.allSettled([api.get('/api/groups').then(add)]).then((results) => {
+        if (load !== _sizeGroupsLoad) return;
+        _sizeGroupsPending = false;
+        _sizeGroupsFailed = results.some((r) => r.status === 'rejected');
+        renderSizeExceptions();
+        if (results.every((r) => r.status === 'rejected')) {
+            showToast(i18nT('groups.load_failed', 'Failed to load dialogs'), 'error');
+        }
+    });
 }
 
 // Disk rotation status line under the auto-rotate toggle: current usage
 // against the cap and the last sweep that removed files. Refreshed on open
 // and after every server-side sweep (disk_rotator_swept).
 let _diskRotatorWsWired = false;
-function renderDiskRotatorStatus(s) {
+function renderDiskRotatorStatus(s, space) {
     const el = document.getElementById('setting-disk-rotate-status');
     if (!el) return;
-    if (!s?.enabled || !(s.capBytes > 0)) {
-        el.classList.add('hidden');
-        return;
-    }
-    const parts = [
-        i18nTf(
-            'settings.disk.rotate_status',
-            { used: formatBytes(s.totalBytes || 0), cap: formatBytes(s.capBytes) },
-            `Using ${formatBytes(s.totalBytes || 0)} of ${formatBytes(s.capBytes)}.`,
-        ),
-    ];
-    const last = s.last?.lastRotation;
-    if (last?.deleted > 0) {
-        const when = new Date(last.at).toLocaleString();
+    const parts = [];
+    if (s?.enabled && s.capBytes > 0) {
         parts.push(
             i18nTf(
-                'settings.disk.rotate_last',
-                { when, count: last.deleted },
-                `Last rotation ${when}: removed ${last.deleted} oldest files.`,
+                'settings.disk.rotate_status',
+                { used: formatBytes(s.totalBytes || 0), cap: formatBytes(s.capBytes) },
+                `Using ${formatBytes(s.totalBytes || 0)} of ${formatBytes(s.capBytes)}.`,
+            ),
+        );
+        const last = s.last?.lastRotation;
+        if (last?.deleted > 0) {
+            const when = new Date(last.at).toLocaleString();
+            parts.push(
+                i18nTf(
+                    'settings.disk.rotate_last',
+                    { when, count: last.deleted },
+                    `Last rotation ${when}: removed ${last.deleted} oldest files.`,
+                ),
+            );
+        }
+        if (s.last?.error) {
+            parts.push(
+                i18nTf('settings.disk.rotate_error', { msg: s.last.error }, `Last sweep failed: ${s.last.error}`),
+            );
+        }
+    }
+    // /api/space beside the used/cap line: the same remaining-space
+    // figure the status bar shows (limit-aware when a cap is set,
+    // filesystem free space otherwise). Shown even when rotation is off
+    // — the value is still the disk headroom that matters.
+    if (Number.isFinite(space?.remaining) && space.remaining >= 0) {
+        parts.push(
+            i18nTf(
+                'settings.disk.space_remaining',
+                { remaining: formatBytes(space.remaining) },
+                `Remaining space: ${formatBytes(space.remaining)}.`,
             ),
         );
     }
-    if (s.last?.error) {
-        parts.push(
-            i18nTf('settings.disk.rotate_error', { msg: s.last.error }, `Last sweep failed: ${s.last.error}`),
-        );
+    if (!parts.length) {
+        el.classList.add('hidden');
+        return;
     }
     el.textContent = parts.join(' ');
     el.classList.remove('hidden');
@@ -114,11 +164,17 @@ async function refreshDiskRotatorStatus() {
         _diskRotatorWsWired = true;
         ws.on('disk_rotator_swept', () => refreshDiskRotatorStatus());
     }
-    try {
-        renderDiskRotatorStatus(await api.get('/api/maintenance/disk-rotator/status'));
-    } catch {
-        renderDiskRotatorStatus(null);
+    const [rotator, space] = await Promise.allSettled([
+        api.get('/api/maintenance/disk-rotator/status'),
+        api.get('/api/space', { timeoutMs: 5000 }),
+    ]);
+    if (space.status === 'rejected') {
+        console.warn('[settings] /api/space failed:', space.reason);
     }
+    renderDiskRotatorStatus(
+        rotator.status === 'fulfilled' ? rotator.value : null,
+        space.status === 'fulfilled' ? space.value : null,
+    );
 }
 
 export async function loadSettings() {
@@ -251,8 +307,12 @@ export async function loadSettings() {
             }
             select.value = limit;
         }
+        // Saved exemption ids may be numbers (Telegram ids in JSON) —
+        // normalize to strings so they match the picker's option values.
+        // Anything that is neither a string nor a number is dropped
+        // instead of being silently lost on the next autosave.
         _sizeExemptGroups = Array.isArray(dm.sizeLimitExemptGroups)
-            ? [...new Set(dm.sizeLimitExemptGroups.filter((id) => typeof id === 'string' && id))] : [];
+            ? [...new Set(dm.sizeLimitExemptGroups.filter((id) => (typeof id === 'string' || typeof id === 'number') && String(id) !== '').map((id) => String(id)))] : [];
         _sizeGroups = [];
         _sizeGroupsPending = !isGuest;
         _sizeGroupsFailed = false;
@@ -268,30 +328,9 @@ export async function loadSettings() {
                 _scheduleAutoSave();
             }
         };
-        const sizeGroupsLoad = ++_sizeGroupsLoad;
-        if (!isGuest) {
-            // Only chats configured for downloads can hit a size limit, so the
-            // list comes from the saved groups, not a Telegram dialog fetch.
-            const byId = new Map();
-            const add = (rows) => {
-                if (sizeGroupsLoad !== _sizeGroupsLoad || !Array.isArray(rows)) return;
-                for (const group of rows) {
-                    if (group?.id == null || String(group.id) === '') continue;
-                    byId.set(String(group.id), group);
-                }
-                _sizeGroups = [...byId.values()];
-                renderSizeExceptions();
-            };
-            Promise.allSettled([api.get('/api/groups').then(add)]).then((results) => {
-                if (sizeGroupsLoad !== _sizeGroupsLoad) return;
-                _sizeGroupsPending = false;
-                _sizeGroupsFailed = results.some((r) => r.status === 'rejected');
-                renderSizeExceptions();
-                if (results.every((r) => r.status === 'rejected')) {
-                    showToast(i18nT('groups.load_failed', 'Failed to load dialogs'), 'error');
-                }
-            });
-        }
+        const retryExceptions = document.getElementById('size-exempt-retry');
+        if (retryExceptions) retryExceptions.onclick = () => _loadSizeExemptGroups();
+        if (!isGuest) _loadSizeExemptGroups();
 
 
         // Auto-rotate toggle (deletes oldest unpinned downloads when the cap
@@ -3003,11 +3042,16 @@ async function _maintBrowseLogs() {
                     // 30 s ceiling on the read — large logs over a slow link
                     // shouldn't lock the UI forever and an aborted fetch
                     // releases the in-flight server-side stream.
+                    // Viewer fetches only the last 500 lines — rendering
+                    // the full 10,000-line tail froze the sheet on large
+                    // logs. The full tail stays one click away via the
+                    // Download link below (lines=10000).
+                    const LOG_VIEW_LINES = 500;
                     const ctrl = new AbortController();
                     const timer = setTimeout(() => ctrl.abort(), 30000);
                     try {
                         const res = await fetch(
-                            `/api/maintenance/logs/download?name=${encodeURIComponent(name)}&lines=10000`,
+                            `/api/maintenance/logs/download?name=${encodeURIComponent(name)}&lines=${LOG_VIEW_LINES}`,
                             { signal: ctrl.signal },
                         );
                         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -3016,6 +3060,7 @@ async function _maintBrowseLogs() {
                             title: name,
                             content: `
                                 <div class="flex items-center justify-end gap-2 mb-2">
+                                    <span class="text-[11px] text-tg-textSecondary mr-auto">${escapeHtml(i18nT('maintenance.logs.tail_help', 'Viewer shows the last 500 lines per file. Download gets the full 10,000-line tail.'))}</span>
                                     <button class="tg-btn-secondary text-xs px-3 py-1" id="log-copy-btn">${escapeHtml(i18nT('maintenance.logs.copy', 'Copy'))}</button>
                                     <a class="tg-btn-secondary text-xs px-3 py-1" href="/api/maintenance/logs/download?name=${encodeURIComponent(name)}&lines=10000" download="${escapeHtml(name)}">${escapeHtml(i18nT('maintenance.logs.download', 'Download'))}</a>
                                 </div>

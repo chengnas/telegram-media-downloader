@@ -24,10 +24,17 @@ func (a *App) ingestTelegram(ctx context.Context, message *tg.Message, groupID, 
 }
 
 func (a *App) ingestTelegramWithForward(ctx context.Context, message *tg.Message, groupID, groupName, accountID string, transport telegram.MediaDownloader, directForward func(context.Context, telegram.ForwardMessageRequest) error) (download.Record, error) {
+	// Only the purge gate is held under the lock. A download can run for
+	// a long time; holding mediaMu across it would stall purge/recovery
+	// (their write lock waits for every reader) and every other media
+	// writer queued behind it. Purge and recovery stop the monitor
+	// first, so in-flight engine downloads are drained by Stop; this
+	// gate only rejects starting new work while a purge is planned.
 	a.mediaMu.RLock()
-	defer a.mediaMu.RUnlock()
-	if err := a.mediaWritable(ctx); err != nil {
-		return download.Record{}, err
+	mediaErr := a.mediaWritable(ctx)
+	a.mediaMu.RUnlock()
+	if mediaErr != nil {
+		return download.Record{}, mediaErr
 	}
 	attachment, err := telegram.MessageAttachment(message)
 	if err != nil {
@@ -135,6 +142,11 @@ func (a *App) ingestTelegramWithForward(ctx context.Context, message *tg.Message
 		outcome = "duplicate_skipped"
 	} else if record.Reused {
 		outcome = "reused"
+	}
+	// A finished download changes the catalog total (and the remaining
+	// space): drop the cached value so the next space/stats read is fresh.
+	if !record.Skipped && !record.Reused {
+		a.invalidateCatalogBytes()
 	}
 	forwardStatus := "not_applicable"
 	deleteAfterForward := false

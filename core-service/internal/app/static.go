@@ -69,6 +69,15 @@ func newStaticHandler(files fs.FS) http.Handler {
 				body.contentType = "text/html; charset=utf-8"
 				body.data = htmlAsset.ReplaceAll(data, []byte(`${1}="${2}?v=`+version.AppVersion+"-"+assetRevision+`"`))
 			}
+			if name == "sw.js" {
+				// Stamp the service worker's cache version from the same
+				// single revision as every ?v= asset URL, so a deploy
+				// evicts old shell + asset caches without a hand-edited
+				// literal in sw.js.
+				body.rewritten = true
+				body.contentType = "application/javascript; charset=utf-8"
+				body.data = bytes.ReplaceAll(data, []byte("__TGDL_ASSET_REVISION__"), []byte(version.AppVersion+"-"+assetRevision))
+			}
 			if strings.HasPrefix(name, "js/") && strings.HasSuffix(name, ".js") {
 				body.rewritten = true
 				body.contentType = "application/javascript; charset=utf-8"

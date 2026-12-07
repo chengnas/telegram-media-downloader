@@ -1,6 +1,12 @@
 // Package backup implements restart-safe SQLite snapshots without involving a
 // second runtime. SQLite's VACUUM INTO gives a consistent copy while readers
 // continue to use WAL.
+//
+// Never back up the live database by copying db.sqlite (or its -wal/-shm
+// sidecars) with cp/rsync: in WAL mode the main file alone is an
+// inconsistent, possibly corrupt image of the database. VACUUM INTO is the
+// only supported way to copy it; Snapshot and the daily snapshot loop below
+// are the code paths that do it.
 package backup
 
 import (
@@ -13,6 +19,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -46,6 +53,8 @@ func Snapshot(ctx context.Context, db *sql.DB, destination, label string) (Resul
 		return Result{}, err
 	}
 	defer os.Remove(tmpPath)
+	// VACUUM INTO — not a file copy: the live database runs in WAL mode,
+	// so copying db.sqlite directly would produce an inconsistent image.
 	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, tmpPath); err != nil {
 		return Result{}, fmt.Errorf("snapshot SQLite database: %w", err)
 	}
@@ -61,6 +70,75 @@ func Snapshot(ctx context.Context, db *sql.DB, destination, label string) (Resul
 	}
 	result.Path = finalPath
 	return result, nil
+}
+
+// Verify opens a snapshot read-only and runs PRAGMA quick_check on it, so a
+// snapshot that VACUUM INTO produced but the disk corrupted is caught
+// before it is the only copy anyone trusts.
+func Verify(ctx context.Context, path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("snapshot path is required")
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return fmt.Errorf("open snapshot: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	rows, err := db.QueryContext(ctx, `PRAGMA quick_check`)
+	if err != nil {
+		return fmt.Errorf("verify snapshot: %w", err)
+	}
+	defer rows.Close()
+	var results []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return fmt.Errorf("verify snapshot: %w", err)
+		}
+		results = append(results, line)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("verify snapshot: %w", err)
+	}
+	if len(results) != 1 || results[0] != "ok" {
+		return fmt.Errorf("snapshot %s failed quick_check: %s", path, strings.Join(results[:min(len(results), 5)], "; "))
+	}
+	return nil
+}
+
+// PruneSnapshots keeps the newest retain snapshots with the given label in
+// dir and removes the rest. It returns how many files were removed.
+func PruneSnapshots(dir, label string, retain int) (int, error) {
+	if retain < 1 {
+		retain = 1
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, fmt.Errorf("list snapshots: %w", err)
+	}
+	prefix := sanitizeLabel(label) + "-"
+	suffix := ".sqlite"
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
+			names = append(names, name)
+		}
+	}
+	// Snapshot names embed a UTC timestamp, so lexical order is age order.
+	sort.Strings(names)
+	removed := 0
+	for _, name := range names[:max(0, len(names)-retain)] {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return removed, fmt.Errorf("prune snapshot %s: %w", name, err)
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func sanitizeLabel(label string) string {

@@ -112,6 +112,9 @@ type App struct {
 	cluster              cluster.Store
 	clusterHTTP          *cluster.Client
 	clusterMu            sync.Mutex
+	peerIDMu             sync.Mutex // guards peerIDCache
+	peerIDCache          string
+	peerIDCacheAt        time.Time
 	clusterWG            sync.WaitGroup
 	clusterClosed        bool
 	clusterSyncMu        sync.Mutex
@@ -121,6 +124,9 @@ type App struct {
 	loginRL              *rateLimiter
 	handler              http.Handler
 	configMu             sync.Mutex
+	monitorMu            sync.RWMutex // guards monitorCfg and peerID; keyed on the stored kv value
+	monitorCfg           *monitorConfig
+	monitorCfgRaw        string
 	dedupMu              sync.Mutex
 	dedupWG              sync.WaitGroup
 	dedupClosed          bool
@@ -166,30 +172,46 @@ type App struct {
 	dbIntegrityStatus    map[string]any
 	filesVerifyStatus    map[string]any
 	filesVerifyLastRun   map[string]any
-	filesSweeping        atomic.Bool // one integrity pass at a time, manual or periodic
-	diskRotatorMu        sync.Mutex  // one rotation pass at a time
+	dailySnapshotStatus  map[string]any // guarded by maintenanceMu
+	filesSweeping        atomic.Bool    // one integrity pass at a time, manual or periodic
+	diskRotatorMu        sync.Mutex     // one rotation pass at a time
 	diskRotatorWake      chan struct{}
 	diskRotatorStatus    map[string]any // guarded by maintenanceMu
-	reindexStatus        map[string]any
-	reindexLastRun       map[string]any
-	vacuumStatus         map[string]any
-	setupRL              *rateLimiter
-	secureCookies        bool
-	output               io.Writer
-	resetMu              sync.Mutex
-	resetTokens          map[string]time.Time
-	chatRecheckMu        sync.Mutex
-	chatRecheck          chatRecheckState
-	chatRecheckWG        sync.WaitGroup
-	chatRecheckClosed    bool
-	groupRefreshMu       sync.Mutex
-	groupRefreshInfo     groupRefreshState
-	groupRefreshPhotos   groupRefreshState
-	groupRefreshWG       sync.WaitGroup
-	groupRefreshClosed   bool
-	dialogPhotos         dialogPhotoCache
-	nsfw                 *nsfwRuntime
-	faces                *facesService
+	// Rotator stall state (guarded by maintenanceMu): consecutive sweeps
+	// that deleted nothing while still over the cap. Two in a row mark the
+	// rotator stalled (disk_rotator_stalled event + status page flag).
+	diskRotatorStalled       bool
+	diskRotatorStalledSweeps int
+	// catalogBytes cache: the catalog total is read by the space endpoint,
+	// the stats push and every rotator sweep. A short TTL keeps those reads
+	// off SQLite; mutations invalidate it (see invalidateCatalogBytes).
+	catalogCacheMu      sync.Mutex
+	catalogCacheBytes   int64
+	catalogCacheAt      time.Time
+	catalogCacheValid   bool
+	diskRotationDeleted atomic.Int64 // files deleted by rotation since boot, for /metrics
+	logRingMu           sync.Mutex
+	logRing             []logEntry // newest logRingCapacity structured lines, for /api/maintenance/logs/recent
+	reindexStatus       map[string]any
+	reindexLastRun      map[string]any
+	vacuumStatus        map[string]any
+	setupRL             *rateLimiter
+	secureCookies       bool
+	output              io.Writer
+	resetMu             sync.Mutex
+	resetTokens         map[string]time.Time
+	chatRecheckMu       sync.Mutex
+	chatRecheck         chatRecheckState
+	chatRecheckWG       sync.WaitGroup
+	chatRecheckClosed   bool
+	groupRefreshMu      sync.Mutex
+	groupRefreshInfo    groupRefreshState
+	groupRefreshPhotos  groupRefreshState
+	groupRefreshWG      sync.WaitGroup
+	groupRefreshClosed  bool
+	dialogPhotos        dialogPhotoCache
+	nsfw                *nsfwRuntime
+	faces               *facesService
 }
 
 var wsUpgrader = websocket.Upgrader{
@@ -243,7 +265,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		ttl = 7 * 24 * time.Hour
 	}
 	read := dbread.NewHandler(filepath.Join(cfg.DataDir, "db.sqlite"), nil)
-	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), nsfw: newNSFWRuntime()}
+	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), dailySnapshotStatus: maintenanceIdleStatus("dbDailySnapshot"), nsfw: newNSFWRuntime()}
 	a.gateForwards = cfg.RequireMonitorForwards
 	a.restart = cfg.Restart
 	// bootID tells the dashboard that a restart has finished.
@@ -294,10 +316,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	a.monitor.SetMessageArchiver(a.archiveLiveMessage)
 	a.forwarder, a.forwards = a.monitor, make(chan struct{}, 1)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "tgdl-server"})
-	})
+	mux.HandleFunc("GET /health", a.handleHealth)
 	mux.HandleFunc("GET /api/auth_check", a.handleAuthCheck)
 	mux.Handle("POST /api/login", a.loginRL.middleware(http.HandlerFunc(a.handleLogin)))
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
@@ -376,6 +395,15 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	a.backups, err = backup.NewManager(a.ctx, backup.Options{
 		Writer: db.Writer, Reader: db.Reader, DataDir: a.dataDir, DownloadsDir: a.downloadsDir, Secret: a.shareSecret,
 		Publish: func(kind string, payload map[string]any) {
+			if kind == "log" {
+				// Feed the maintenance log viewer's backfill ring; the
+				// broadcast below keeps the live tail working.
+				ts, _ := payload["ts"].(int64)
+				if ts == 0 {
+					ts = time.Now().UnixMilli()
+				}
+				a.recordLogAt(toString(payload["source"]), toString(payload["level"]), toString(payload["msg"]), ts)
+			}
 			a.hub.Broadcast(ws.Event{Type: kind, Flat: true, Payload: payload, Roles: []string{"admin"}})
 		},
 		LockSnapshot: func() func() { a.configMu.Lock(); return a.configMu.Unlock },
@@ -642,10 +670,7 @@ func (a *App) Close() error {
 			a.read.Close()
 		}
 		if a.db != nil {
-			if a.db.Reader != nil {
-				a.db.Reader.Close()
-			}
-			a.closeErr = errors.Join(a.closeErr, a.db.Writer.Close())
+			a.closeErr = errors.Join(a.closeErr, a.db.Close())
 		}
 		if a.releaseOwnership != nil {
 			a.releaseOwnership()

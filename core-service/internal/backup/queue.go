@@ -179,8 +179,10 @@ func (m *Manager) claim(ctx context.Context, id int64) (job, error) {
 func (m *Manager) work(ctx context.Context, id int64, w *worker) {
 	// Independent destinations run concurrently; each destination has one writer
 	// to serialize aliases of the same file, snapshots and retention.
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	// An idle destination backs off exponentially (1s -> 30s cap) instead
+	// of polling the queue every second: new jobs wake it immediately,
+	// so a long sleep only delays recovery from a missed wake.
+	idleDelay := time.Second
 	drained := false
 	var provider Provider
 	var pacer *uploadPacer
@@ -249,6 +251,7 @@ func (m *Manager) work(ctx context.Context, id int64, w *worker) {
 						e = m.retention(ctx, d, done, provider)
 						w.running.Store(false)
 						if e == nil {
+							idleDelay = time.Second
 							continue
 						}
 						m.Log("warn", fmt.Sprintf("retention on #%d remains pending: %v", id, e))
@@ -260,6 +263,7 @@ func (m *Manager) work(ctx context.Context, id int64, w *worker) {
 					w.running.Store(true)
 					m.transfer(withUploadPacer(ctx, pacer), d, j, provider)
 					w.running.Store(false)
+					idleDelay = time.Second
 					continue
 				}
 				if !errors.Is(e, sql.ErrNoRows) && ctx.Err() == nil {
@@ -276,9 +280,27 @@ func (m *Manager) work(ctx context.Context, id int64, w *worker) {
 			return
 		case <-w.wake:
 			drained = false
-		case <-ticker.C:
+			idleDelay = time.Second
+		case <-time.After(idleDelay):
+			idleDelay = nextBackupIdleDelay(idleDelay)
 		}
 	}
+}
+
+// maxBackupIdleDelay caps how long an idle destination worker sleeps
+// between queue polls. New jobs wake it, so a long sleep only delays
+// recovery from a missed wake.
+const maxBackupIdleDelay = 30 * time.Second
+
+func nextBackupIdleDelay(d time.Duration) time.Duration {
+	if d >= maxBackupIdleDelay {
+		return maxBackupIdleDelay
+	}
+	d *= 2
+	if d > maxBackupIdleDelay {
+		return maxBackupIdleDelay
+	}
+	return d
 }
 func (m *Manager) transfer(ctx context.Context, d destination, j job, p Provider) {
 	var err error
