@@ -19,6 +19,52 @@ import (
 	"github.com/botnick/telegram-media-downloader/core-service/internal/version"
 )
 
+func TestReleaseUpdateBackupProtectionRequiresAdminAndConfirmation(t *testing.T) {
+	a, err := newConfiguredTestApp(context.Background(), Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	dir := filepath.Join(a.dataDir, "backups")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := protectUpdateSnapshots(dir); err != nil {
+		t.Fatal(err)
+	}
+	token, err := a.sessions.Create(context.Background(), "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(auth, confirm bool) int {
+		r := httptest.NewRequest("POST", "/api/update/backup-protection/release", nil)
+		if auth {
+			r.AddCookie(&http.Cookie{Name: a.sessions.CookieName(), Value: token})
+		}
+		if confirm {
+			r.Header.Set("X-Confirm-Update-Stopped", "yes")
+		}
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := do(false, true); got == 200 {
+		t.Fatal("unauthenticated request succeeded")
+	}
+	if got := do(true, false); got != 400 {
+		t.Fatalf("missing confirmation: %d", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, updateSnapshotProtection)); err != nil {
+		t.Fatal(err)
+	}
+	if got := do(true, true); got != 200 {
+		t.Fatalf("release: %d", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, updateSnapshotProtection)); !os.IsNotExist(err) {
+		t.Fatalf("marker still exists: %v", err)
+	}
+}
+
 func TestOneClickUpdateSnapshotsAndTriggersWatchtower(t *testing.T) {
 	var pings, triggers atomic.Int64
 	watchtower := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

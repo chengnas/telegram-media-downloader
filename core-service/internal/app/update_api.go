@@ -47,6 +47,27 @@ func registerUpdateRoutes(mux *http.ServeMux, a *App) {
 	mux.Handle("POST /api/update", a.requireAdmin(http.HandlerFunc(a.handleUpdateRun)))
 	mux.Handle("GET /api/auto-update/status", a.requireAdmin(http.HandlerFunc(a.handleAutoUpdateJob)))
 	mux.Handle("GET /api/update/history", a.requireAdmin(http.HandlerFunc(a.handleUpdateHistory)))
+	mux.Handle("POST /api/update/backup-protection/release", a.requireAdmin(http.HandlerFunc(a.handleReleaseUpdateProtection)))
+}
+
+func (a *App) handleReleaseUpdateProtection(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Confirm-Update-Stopped") != "yes" {
+		writeJSONError(w, http.StatusBadRequest, "Confirm all updates have stopped before releasing backup protection")
+		return
+	}
+	dir := filepath.Join(a.dataDir, "backups")
+	unlock, err := lockUpdateSnapshots(r.Context(), dir)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "Cannot acquire backup lock: "+err.Error())
+		return
+	}
+	defer unlock()
+	if err := os.Remove(filepath.Join(dir, updateSnapshotProtection)); err != nil && !os.IsNotExist(err) {
+		writeJSONError(w, http.StatusInternalServerError, "Cannot release backup protection: "+err.Error())
+		return
+	}
+	a.logf("WARNING: administrator manually released update backup protection after confirming updates stopped")
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func envInt(name string, fallback int) int {

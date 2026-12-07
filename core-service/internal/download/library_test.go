@@ -35,6 +35,38 @@ func openTestLibrary(t *testing.T, dir string) (*Library, *store.DB) {
 	return library, db
 }
 
+func TestExistingSkipDuplicatesChecksActualContent(t *testing.T) {
+	library, _ := openTestLibrary(t, t.TempDir())
+	client := clientFunc(func(_ context.Context, _ telegram.MediaIdentity, w io.Writer) error {
+		_, err := w.Write([]byte("good"))
+		return err
+	})
+	item := Item{GroupID: "1", GroupName: "One", MessageID: 1, Name: "test.bin", Type: "document", Identity: telegram.MediaIdentity{Kind: "document", ID: "123", Size: 4}}
+	first, err := library.Ingest(context.Background(), item, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(library.root, first.Path)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("evil"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	item.GroupID, item.MessageID, item.SkipDuplicates = "2", 2, true
+	_, found, err := library.existing(context.Background(), item, `d.telegram_media_kind=? AND d.telegram_media_id=?`, item.Identity.Kind, item.Identity.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		t.Fatal("modified file accepted as existing duplicate")
+	}
+}
+
 func TestLibraryPersistsLiveIdentityAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	library, db := openTestLibrary(t, dir)

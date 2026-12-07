@@ -1072,6 +1072,8 @@
     "update.backup.warning": "Cadangan pembaruan dilindungi",
     "update.backup.explanation": "Pembersihan otomatis dijeda untuk melindungi cadangan rollback. Pembaruan dapat berlanjut sampai batas kapasitas tercapai.",
     "update.backup.usage": "{count} / {countLimit} cadangan; {size} / {limit}",
+    "update.backup.release": "Lepaskan perlindungan cadangan",
+    "update.backup.release_confirm": "Pastikan semua pembaruan telah berhenti dan cadangan tidak lagi diperlukan untuk pemulihan. Pembaruan berikutnya dapat menghapus snapshot lama. Lanjutkan?",
     "update.backup.recovery": "Untuk melanjutkan retensi, hentikan semua instance dashboard dan Watchtower. Pastikan tidak ada pembaruan berjalan dan tidak ada snapshot yang diperlukan untuk rollback. Hapus penanda di bawah, lalu mulai ulang layanan.",
     "update.history.title": "Riwayat Pembaruan",
     "update.history.help": "Log audit setiap klik Instal Pembaruan — kode error terstruktur memudahkan diagnosis kegagalan berulang.",

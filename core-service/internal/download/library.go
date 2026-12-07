@@ -515,24 +515,79 @@ func (l *Library) existing(ctx context.Context, item Item, where string, args ..
 	if err != nil {
 		return Record{}, false, err
 	}
-	defer rows.Close()
+	type existingCandidate struct {
+		id        int64
+		path, sum string
+	}
+	var candidates []existingCandidate
 	for rows.Next() {
-		var id int64
-		var path, sum string
-		if err := rows.Scan(&id, &path, &sum); err != nil {
+		var c existingCandidate
+		if err := rows.Scan(&c.id, &c.path, &c.sum); err != nil {
+			rows.Close()
 			return Record{}, false, err
 		}
-		f, info, err := l.open(path)
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Record{}, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return Record{}, false, err
+	}
+	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return Record{}, false, err
+		}
+		if c.sum == "" {
+			continue
+		}
+		f, info, err := l.open(c.path)
 		if err != nil {
 			continue
 		}
-		f.Close()
-		if info.Size() <= 0 {
+		if info.Size() <= 0 || (item.Identity.Size > 0 && info.Size() != item.Identity.Size) {
+			f.Close()
 			continue
 		}
-		return Record{ID: id, Path: filepath.ToSlash(path), SHA256: sum, Reused: true, Skipped: true}, true, nil
+		fingerprint, err := fileFingerprint(f, info)
+		if err != nil {
+			f.Close()
+			return Record{}, false, err
+		}
+		h := sha256.New()
+		buf := make([]byte, 1<<20)
+		for {
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			var n int
+			n, err = f.Read(buf)
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+			}
+			if err != nil {
+				break
+			}
+		}
+		after, statErr := f.Stat()
+		var stamp string
+		if statErr == nil {
+			stamp, statErr = fileFingerprint(f, after)
+		}
+		f.Close()
+		if err != io.EOF {
+			if err != nil {
+				return Record{}, false, err
+			}
+			continue
+		}
+		if statErr != nil || !sameMedia(info, after) || fingerprint != stamp || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), c.sum) {
+			continue
+		}
+		return Record{ID: c.id, Path: filepath.ToSlash(c.path), SHA256: c.sum, Reused: true, Skipped: true}, true, nil
 	}
-	return Record{}, false, rows.Err()
+	return Record{}, false, nil
 }
 
 func (l *Library) reuse(ctx context.Context, item Item, where string, args ...any) (Record, bool, error) {

@@ -17,14 +17,17 @@ import (
 //     against the cap; diskUsageBytes is the raw scan (see usedBytes).
 //
 // Source identifies whether the figure comes from the cap or filesystem.
+// DiskUsageStatus is complete, incomplete (byte counts are lower bounds and
+// remaining is conservatively zero), or not_scanned when no cap is set.
 type spaceInfo struct {
-	Remaining      int64  `json:"remaining"`
-	Source         string `json:"source"`
-	CapBytes       int64  `json:"capBytes"`
-	UsedBytes      int64  `json:"usedBytes"`
-	DiskUsageBytes int64  `json:"diskUsageBytes"`
-	CapRemaining   int64  `json:"capRemaining"`
-	FilesystemFree int64  `json:"filesystemFree"`
+	Remaining       int64  `json:"remaining"`
+	Source          string `json:"source"`
+	CapBytes        int64  `json:"capBytes"`
+	UsedBytes       int64  `json:"usedBytes"`
+	DiskUsageBytes  int64  `json:"diskUsageBytes"`
+	CapRemaining    int64  `json:"capRemaining"`
+	FilesystemFree  int64  `json:"filesystemFree"`
+	DiskUsageStatus string `json:"diskUsageStatus"`
 }
 
 func (a *App) remainingSpace(ctx context.Context) (spaceInfo, error) {
@@ -38,7 +41,7 @@ func (a *App) remainingSpace(ctx context.Context) (spaceInfo, error) {
 	if err != nil {
 		return spaceInfo{}, err
 	}
-	info := spaceInfo{CapBytes: capBytes, FilesystemFree: int64(free), Source: "filesystem", Remaining: int64(free)}
+	info := spaceInfo{CapBytes: capBytes, FilesystemFree: int64(free), Source: "filesystem", Remaining: int64(free), DiskUsageStatus: "not_scanned"}
 	if capBytes <= 0 {
 		return info, nil
 	}
@@ -48,8 +51,17 @@ func (a *App) remainingSpace(ctx context.Context) (spaceInfo, error) {
 	}
 	onDisk, err := a.diskUsageBytes(ctx)
 	if err != nil {
-		return spaceInfo{}, err
+		if ctx.Err() != nil {
+			return spaceInfo{}, ctx.Err()
+		}
+		info.DiskUsageStatus = "incomplete"
+		info.UsedBytes = max(catalog, onDisk)
+		info.DiskUsageBytes = onDisk
+		info.Remaining = 0
+		info.Source = "limit"
+		return info, nil
 	}
+	info.DiskUsageStatus = "complete"
 	used := max(catalog, onDisk)
 	info.UsedBytes = used
 	info.DiskUsageBytes = onDisk

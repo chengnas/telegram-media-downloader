@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -126,5 +127,37 @@ func TestDiskUsageScanFailureIsNotCached(t *testing.T) {
 	}
 	if n, err := a.diskUsageBytes(context.Background()); err != nil || n != 7 {
 		t.Fatalf("retry = %d, %v", n, err)
+	}
+}
+
+func TestSpaceIncompleteScanIsConservative(t *testing.T) {
+	a, _ := socketTestApp(t)
+	if err := os.MkdirAll(a.downloadsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rotationRow(t, a, 1, 1, "one.bin")
+	setDiskRotation(t, a, false, "1000B", nil)
+	_, _ = a.diskUsageCache.getContextWithErrorTTL(context.Background(), func() (int64, error) {
+		return 150, errors.New("unreadable entry")
+	}, diskUsageErrorTTL)
+	w := httptest.NewRecorder()
+	a.handleAPISpace(w, httptest.NewRequest("GET", "/api/space", nil))
+	var v map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || v["diskUsageStatus"] != "incomplete" || v["diskUsageBytes"] != float64(150) || v["usedBytes"] != float64(150) || v["remaining"] != float64(0) || v["capRemaining"] != float64(0) {
+		t.Fatalf("incomplete: %d %v", w.Code, v)
+	}
+}
+
+func TestWalkDiskUsageMissingRootAndCancellation(t *testing.T) {
+	if _, err := walkDiskUsage(context.Background(), filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("missing root reported as complete")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := walkDiskUsage(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation: %v", err)
 	}
 }

@@ -19,7 +19,7 @@ import (
 var htmlAsset = regexp.MustCompile(`\b(src|href)="(/(?:js|locales|css)/[^"?]+\.(?:js|json|css))"`)
 var jsImport = regexp.MustCompile(`(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}/[^'"?]+\.js)(['"])`)
 
-const assetRevision = "space-estimate1-update-backup1"
+const assetRevision = "space-estimate1-update-backup2"
 
 type staticBody struct {
 	data             []byte

@@ -15,6 +15,7 @@ type genCache struct {
 	valid  bool
 	at     time.Time
 	value  int64
+	err    error
 	epoch  uint64
 	flight *cacheFlight
 }
@@ -32,15 +33,23 @@ func (c *genCache) get(load func() (int64, error)) (int64, error) {
 }
 
 func (c *genCache) getContext(ctx context.Context, load func() (int64, error)) (int64, error) {
+	return c.getContextWithErrorTTL(ctx, load, 0)
+}
+
+func (c *genCache) getContextWithErrorTTL(ctx context.Context, load func() (int64, error), errorTTL time.Duration) (int64, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		c.mu.Lock()
-		if c.valid && time.Since(c.at) < c.ttl {
-			v := c.value
+		ttl := c.ttl
+		if c.err != nil {
+			ttl = errorTTL
+		}
+		if c.valid && time.Since(c.at) < ttl {
+			v, err := c.value, c.err
 			c.mu.Unlock()
-			return v, nil
+			return v, err
 		}
 		if f := c.flight; f != nil {
 			epoch := c.epoch
@@ -71,8 +80,11 @@ func (c *genCache) getContext(ctx context.Context, load func() (int64, error)) (
 		c.mu.Lock()
 		f.value, f.err = v, err
 		current := epoch == c.epoch
-		if current && err == nil {
-			c.value, c.at, c.valid = v, started, true
+		if current && (err == nil || (errorTTL > 0 && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded))) {
+			c.value, c.err, c.at, c.valid = v, err, started, true
+			if err != nil {
+				c.at = time.Now()
+			}
 		}
 		if c.flight == f {
 			c.flight = nil

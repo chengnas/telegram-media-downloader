@@ -153,3 +153,25 @@ func TestGenCacheDoesNotCacheErrors(t *testing.T) {
 		t.Fatalf("retry = %d, %v", v, err)
 	}
 }
+
+func TestGenCacheShortErrorTTL(t *testing.T) {
+	c := newGenCache(time.Minute)
+	failure := errors.New("incomplete")
+	var calls int
+	load := func() (int64, error) { calls++; return 12, failure }
+	for i := 0; i < 3; i++ {
+		v, err := c.getContextWithErrorTTL(context.Background(), load, time.Second)
+		if v != 12 || !errors.Is(err, failure) {
+			t.Fatalf("partial result = %d, %v", v, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("loads = %d", calls)
+	}
+	c.mu.Lock()
+	c.at = time.Now().Add(-2 * time.Second)
+	c.mu.Unlock()
+	if v, err := c.getContextWithErrorTTL(context.Background(), func() (int64, error) { return 20, nil }, time.Second); v != 20 || err != nil {
+		t.Fatalf("recovery = %d, %v", v, err)
+	}
+}

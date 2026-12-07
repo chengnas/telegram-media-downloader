@@ -134,6 +134,22 @@ func TestDiskRotatorOffUnlessEnabledWithCap(t *testing.T) {
 	}
 }
 
+func TestDiskRotatorAcceptsCanonicalNestedPath(t *testing.T) {
+	a, _ := socketTestApp(t)
+	if err := os.MkdirAll(filepath.Join(a.downloadsDir, "group"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.downloadsDir, "group", "file.bin"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotationRow(t, a, 1, 1, "group/file.bin")
+	setDiskRotation(t, a, true, "2B", nil)
+	res, active, err := a.sweepDiskRotator(context.Background())
+	if err != nil || !active || res.Deleted != 1 {
+		t.Fatalf("nested rotation: %+v active=%v err=%v", res, active, err)
+	}
+}
+
 func TestDiskRotatorDeletesOldestUnprotectedUntilUnderCap(t *testing.T) {
 	a, _ := socketTestApp(t)
 	ctx := context.Background()

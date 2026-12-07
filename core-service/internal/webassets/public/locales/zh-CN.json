@@ -1233,6 +1233,8 @@
   "update.backup.warning": "更新备份受到保护",
   "update.backup.explanation": "为保护回滚备份，自动剪枝已暂停。达到容量限制之前仍可继续更新。",
   "update.backup.usage": "备份 {count} / {countLimit} 个；空间 {size} / {limit}",
+  "update.backup.release": "解除备份保护",
+  "update.backup.release_confirm": "请确认所有更新已经停止，且不再需要保留的备份用于回滚。今后更新可能删除旧快照。确定继续吗？",
   "update.backup.recovery": "要恢复保留策略，请停止所有控制台实例和 Watchtower，确认没有更新正在运行且不再需要任何保留快照用于回滚，然后删除下方标记文件并重启服务。",
   "update.history.title": "更新历史",
   "update.history.help": "每次点击“安装更新”的审计日志——结构化错误代码有助于诊断反复出现的故障。",

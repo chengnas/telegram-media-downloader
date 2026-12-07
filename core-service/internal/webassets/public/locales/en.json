@@ -1073,6 +1073,8 @@
     "update.backup.warning": "Update backups are protected",
     "update.backup.explanation": "Automatic pruning is paused to protect rollback backups. Updates can continue until the capacity limit is reached.",
     "update.backup.usage": "{count} / {countLimit} backups; {size} / {limit}",
+    "update.backup.release": "Release backup protection",
+    "update.backup.release_confirm": "Confirm all updates have stopped and retained backups are no longer needed for rollback. Future updates may delete old snapshots. Continue?",
     "update.backup.recovery": "To resume retention, stop all dashboard instances and Watchtower. Confirm no update is running and no retained snapshot is needed for rollback. Remove the marker below, then restart the services.",
     "update.history.title": "Update history",
     "update.history.help": "Audit log of every Install update click — the structured error code makes repeat failures easy to diagnose.",

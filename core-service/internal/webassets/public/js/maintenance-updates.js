@@ -161,11 +161,30 @@ async function _refresh() {
         const warning = $('updates-backup-warning');
         if (warning) warning.classList.toggle('hidden', !protection?.protected);
         if (protection?.protected) {
-            $('updates-backup-usage').textContent = i18nTf('update.backup.usage', {
+            const usage = $('updates-backup-usage');
+            const marker = $('updates-backup-marker');
+            if (usage) usage.textContent = i18nTf('update.backup.usage', {
                 count: protection.count, countLimit: protection.countLimit,
                 size: _formatBytes(protection.bytes), limit: _formatBytes(protection.bytesLimit),
             }, `${protection.count} / ${protection.countLimit} backups; ${_formatBytes(protection.bytes)} / ${_formatBytes(protection.bytesLimit)}`);
-            $('updates-backup-marker').textContent = protection.markerPath;
+            if (marker) marker.textContent = protection.markerPath;
+            if (warning && !$('updates-backup-release')) {
+                const button = document.createElement('button');
+                button.id = 'updates-backup-release';
+                button.className = 'mt-2 px-3 py-1 rounded bg-tg-orange text-white';
+                button.textContent = i18nT('update.backup.release', 'Release backup protection');
+                button.addEventListener('click', async () => {
+                    if (!window.confirm(i18nT('update.backup.release_confirm', 'Confirm all updates have stopped and retained backups are no longer needed for rollback. Future updates may delete old snapshots. Continue?'))) return;
+                    button.disabled = true;
+                    try {
+                        const response = await fetch('/api/update/backup-protection/release', { method: 'POST', credentials: 'same-origin', headers: { 'X-Confirm-Update-Stopped': 'yes' } });
+                        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                        await _refresh();
+                    } catch (error) { showToast(error.message, 'error'); }
+                    finally { button.disabled = false; }
+                });
+                warning.appendChild(button);
+            }
         }
         list.innerHTML = _renderRows(r?.history || []);
         _renderStats(r?.history || []);

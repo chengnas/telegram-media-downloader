@@ -322,11 +322,16 @@ func (a *App) rotatorBytes(ctx context.Context) (int64, map[string]carriedPath, 
 	if err := rows.Err(); err != nil {
 		return 0, nil, err
 	}
+	root, err := os.OpenRoot(a.downloadsDir)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer root.Close()
 	var total int64
 	carry := map[string]carriedPath{}
 	for path, counts := range refs {
-		if err := rotationPathSafe(a.downloadsDir, path); err != nil {
-			return 0, nil, err
+		if err := cleanupPathSafe(root, a.downloadsDir, path, false); err != nil && !os.IsNotExist(err) {
+			return 0, nil, fmt.Errorf("disk rotation paused: %w", err)
 		}
 		var recorded int64
 		for size := range counts {
