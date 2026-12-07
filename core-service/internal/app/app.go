@@ -185,10 +185,14 @@ type App struct {
 	// catalogBytes cache: the catalog total is read by the space endpoint,
 	// the stats push and every rotator sweep. A short TTL keeps those reads
 	// off SQLite; mutations invalidate it (see invalidateCatalogBytes).
-	catalogCacheMu      sync.Mutex
-	catalogCacheBytes   int64
-	catalogCacheAt      time.Time
-	catalogCacheValid   bool
+	// The epoch guard in genCache keeps a load that started before an
+	// invalidation from writing a stale value back over a fresher one.
+	catalogCache genCache
+	// diskUsageBytes cache: the on-disk scan of the downloads directory
+	// backs remainingSpace (see usedBytes). It refreshes at most once per
+	// diskUsageTTL and is never invalidated on mutation, so a backfill
+	// cannot turn it into a walk per file.
+	diskUsageCache      genCache
 	diskRotationDeleted atomic.Int64 // files deleted by rotation since boot, for /metrics
 	logRingMu           sync.Mutex
 	logRing             []logEntry // newest logRingCapacity structured lines, for /api/maintenance/logs/recent
@@ -265,7 +269,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		ttl = 7 * 24 * time.Hour
 	}
 	read := dbread.NewHandler(filepath.Join(cfg.DataDir, "db.sqlite"), nil)
-	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), dailySnapshotStatus: maintenanceIdleStatus("dbDailySnapshot"), nsfw: newNSFWRuntime()}
+	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), dailySnapshotStatus: maintenanceIdleStatus("dbDailySnapshot"), nsfw: newNSFWRuntime(), catalogCache: newGenCache(catalogBytesTTL), diskUsageCache: newGenCache(diskUsageTTL)}
 	a.gateForwards = cfg.RequireMonitorForwards
 	a.restart = cfg.Restart
 	// bootID tells the dashboard that a restart has finished.

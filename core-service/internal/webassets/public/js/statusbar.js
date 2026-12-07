@@ -86,15 +86,22 @@ function _applyStatsToBar(stats) {
     }
     const g = $('status-groups');
     if (g && stats.totalGroups != null) g.textContent = stats.totalGroups;
-    const s = $('engine-space');
-    if (s && Number.isFinite(stats.remaining) && stats.remaining >= 0) {
-        paintSpace(s, stats.remaining, stats.remainingSource);
+    // Space goes through applySpace so a WS push and an in-flight HTTP
+    // fetch cannot overwrite each other out of order: whichever claims
+    // the newest sequence wins (see applySpace).
+    if (Number.isFinite(stats.remaining) && stats.remaining >= 0) {
+        applySpace(stats.remaining, stats.remainingSource, ++spaceSequence);
     }
 }
 
 async function refreshStats() {
+    // A WS stats push that lands while this fetch is in flight is newer
+    // than the response will be: drop the HTTP result instead of letting
+    // it paint older numbers over the push.
+    const sequence = ++statsSequence;
     try {
         const stats = await api.get('/api/stats').catch(() => null);
+        if (sequence !== statsSequence) return;
         _applyStatsToBar(stats);
     } catch {
         /* keep last values */
@@ -202,7 +209,21 @@ async function paintUpdateBadge() {
 
 let _updatePollHandle = null;
 let _booted = false;
+// Space + stats sequencing. The bar is fed by two sources that race:
+// the 60 s /api/space + boot /api/stats HTTP fetches, and the WS
+// stats_update / stats_push frames. A fetch that started before a push
+// arrived must not paint its older snapshot over the push, and a push
+// must not be clobbered by a fetch that started earlier but returned
+// later. Every paint claims a sequence number; only the newest claim
+// paints, older ones are dropped.
 let spaceSequence = 0;
+let statsSequence = 0;
+function applySpace(remaining, source, seq) {
+    if (seq < spaceSequence) return;
+    spaceSequence = seq;
+    const el = $('engine-space');
+    if (el) paintSpace(el, remaining, source);
+}
 function paintSpace(el, remaining, source) {
     el.textContent = `${i18nT('header.space_remaining', 'Remaining')} ${formatBytes(remaining)}`;
     el.title = source === 'limit' ? i18nT('header.space_limit', 'Remaining under configured limit') : i18nT('header.space_filesystem', 'Available on download volume');
@@ -216,9 +237,8 @@ async function refreshSpace() {
         const response = await fetch('/api/space', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
         if (!response.ok) throw new Error('space unavailable');
         const value = await response.json();
-        if (sequence !== spaceSequence) return;
         if (!Number.isFinite(value?.remaining) || value.remaining < 0) throw new Error('invalid space');
-        paintSpace(el, value.remaining, value.source);
+        applySpace(value.remaining, value.source, sequence);
     } catch {
         if (sequence === spaceSequence) {
             el.textContent = `${i18nT('header.space_remaining', 'Remaining')} --`;
@@ -265,10 +285,14 @@ export function initStatusBar() {
     // `stats_update` frame with the full payload — no client refetch needed.
     // Server-side debouncing keeps a 50-row bulk delete to a single push.
     refreshStats();
-    ws.on('stats_update', (msg) => _applyStatsToBar(msg?.stats || msg?.payload || null));
+    // A push claims the newest stats sequence, so a boot /api/stats fetch
+    // still in flight is dropped when it returns (see refreshStats); the
+    // space paint inside _applyStatsToBar claims the newest space
+    // sequence the same way.
+    ws.on('stats_update', (msg) => { statsSequence++; _applyStatsToBar(msg?.stats || msg?.payload || null); });
     // Legacy `stats_push` envelope kept for one release while older server
     // builds in the wild upgrade — harmless on new servers (never fires).
-    ws.on('stats_push', (msg) => _applyStatsToBar(msg?.payload || msg?.stats || null));
+    ws.on('stats_push', (msg) => { statsSequence++; _applyStatsToBar(msg?.payload || msg?.stats || null); });
     ws.on('__ws_open', () => refreshStats());
 
     // Live cues from the WebSocket

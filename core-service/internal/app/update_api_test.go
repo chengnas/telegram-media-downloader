@@ -88,6 +88,46 @@ func TestOneClickUpdateSnapshotsAndTriggersWatchtower(t *testing.T) {
 	}
 }
 
+func TestSnapshotForUpdateKeepsOldSnapshotsUntilVerified(t *testing.T) {
+	a, _ := socketTestApp(t)
+	dir := filepath.Join(a.dataDir, "backups")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 6; i++ {
+		name := filepath.Join(dir, "db-pre-update-2026010"+string(rune('0'+i))+"-000000.sqlite")
+		if err := os.WriteFile(name, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Taking the snapshot must not prune: verification has not run yet, so
+	// a snapshot that later fails verification must not have cost old ones.
+	backup, err := a.snapshotForUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snaps, _ := filepath.Glob(filepath.Join(dir, "db-pre-update-*.sqlite"))
+	if len(snaps) != 7 {
+		t.Fatalf("snapshots after snapshotForUpdate = %d, want 7 (6 old + 1 new)", len(snaps))
+	}
+	if err := verifyUpdateSnapshot(context.Background(), backup["path"].(string)); err != nil {
+		t.Fatal(err)
+	}
+	// Only once the new snapshot is verified may the old ones be pruned.
+	if err := pruneUpdateSnapshots(dir); err != nil {
+		t.Fatal(err)
+	}
+	snaps, _ = filepath.Glob(filepath.Join(dir, "db-pre-update-*.sqlite"))
+	if len(snaps) != 5 {
+		t.Fatalf("snapshots after prune = %d, want 5", len(snaps))
+	}
+	for _, old := range []string{"db-pre-update-20260101-000000.sqlite", "db-pre-update-20260102-000000.sqlite"} {
+		if _, err := os.Stat(filepath.Join(dir, old)); !os.IsNotExist(err) {
+			t.Fatalf("oldest snapshot %s was not pruned", old)
+		}
+	}
+}
+
 func TestOneClickUpdateRecordsUnreachableWatchtower(t *testing.T) {
 	t.Setenv("WATCHTOWER_URL", "http://127.0.0.1:1")
 	t.Setenv("WATCHTOWER_HTTP_API_TOKEN", "wt-token")

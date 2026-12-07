@@ -2827,7 +2827,7 @@
   "maintenance.backup.provider.ftp.remoteRoot.label": "远程根目录",
   "maintenance.backup.provider.ftp.remoteRoot.help": "上传文件所在的远程绝对路径，将自动创建。",
   "maintenance.backup.provider.ftp.passiveMode.label": "被动模式",
-  "maintenance.backup.provider.ftp.passiveMode.help": "使用所选命令，数据连接始终使用控制服务器的 IP。",
+  "maintenance.backup.provider.ftp.passiveMode.help": "数据连接始终使用控制服务器的 IP 地址。",
   "maintenance.backup.provider.ftp.passiveMode.option.auto": "IPv4 使用 PASV，IPv6 使用 EPSV",
   "maintenance.backup.provider.ftp.passiveMode.option.epsv": "EPSV",
   "maintenance.backup.provider.ftp.passiveMode.option.pasv": "PASV",

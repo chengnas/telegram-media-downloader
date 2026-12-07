@@ -136,7 +136,6 @@ type rotatedRow struct {
 	id    int64
 	group string
 	path  sql.NullString
-	size  int64
 }
 
 // sweepDiskRotator runs one pass. It returns ok=false when rotation is off
@@ -231,22 +230,14 @@ func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool
 }
 
 func (a *App) catalogBytes(ctx context.Context) (int64, error) {
-	a.catalogCacheMu.Lock()
-	if a.catalogCacheValid && time.Since(a.catalogCacheAt) < catalogBytesTTL {
-		total := a.catalogCacheBytes
-		a.catalogCacheMu.Unlock()
-		return total, nil
-	}
-	a.catalogCacheMu.Unlock()
-	var total int64
-	err := a.db.Reader.QueryRowContext(ctx, catalogBytesQuery).Scan(&total)
-	if err != nil {
+	// The epoch guard inside genCache keeps a query that started before
+	// an invalidation from writing its older snapshot back over a
+	// fresher value cached meanwhile (see gencache.go).
+	return a.catalogCache.get(func() (int64, error) {
+		var total int64
+		err := a.db.Reader.QueryRowContext(ctx, catalogBytesQuery).Scan(&total)
 		return total, err
-	}
-	a.catalogCacheMu.Lock()
-	a.catalogCacheBytes, a.catalogCacheAt, a.catalogCacheValid = total, time.Now(), true
-	a.catalogCacheMu.Unlock()
-	return total, nil
+	})
 }
 
 // catalogBytesTTL bounds how stale the catalog total may be. Readers that
@@ -257,9 +248,7 @@ const catalogBytesTTL = 10 * time.Second
 // invalidateCatalogBytes drops the cached catalog total. Call it after any
 // mutation that changes it: download completion, row deletion, rotation.
 func (a *App) invalidateCatalogBytes() {
-	a.catalogCacheMu.Lock()
-	a.catalogCacheValid = false
-	a.catalogCacheMu.Unlock()
+	a.catalogCache.invalidate()
 }
 
 // catalogBytesQuery sums each stored file once. Rows for the same media
@@ -285,7 +274,7 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	if _, err = tx.ExecContext(ctx, `UPDATE tgdl_file_cleanup SET path=path WHERE 0`); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT d.id,COALESCE(d.group_id,''),d.file_path,COALESCE(d.file_size,0) FROM downloads d
+	rows, err := tx.QueryContext(ctx, `SELECT d.id,COALESCE(d.group_id,''),d.file_path FROM downloads d
 		WHERE d.pinned=0 AND d.rescued_at IS NULL
 		  AND NOT EXISTS(SELECT 1 FROM tgdl_ingest_files i WHERE i.path=REPLACE(d.file_path,char(92),'/'))
 		ORDER BY d.created_at ASC, d.id ASC LIMIT ?`, limit)
@@ -295,7 +284,7 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	var candidates []rotatedRow
 	for rows.Next() {
 		var row rotatedRow
-		if err = rows.Scan(&row.id, &row.group, &row.path, &row.size); err != nil {
+		if err = rows.Scan(&row.id, &row.group, &row.path); err != nil {
 			break
 		}
 		candidates = append(candidates, row)
@@ -306,6 +295,10 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	// Reference counts for the candidates' paths, in one query. The count
 	// includes the candidate rows themselves; each deletion below
 	// decrements it, so a file counts as shared until its last row is gone.
+	// The size is the same MAX(file_size) the catalog total counts for the
+	// path: rows sharing a file can record different sizes (a stale row, a
+	// per-row integrity fix), and deducting the last deleted row's own
+	// size would under-count the freed bytes and keep deleting past the cap.
 	refs, err := batchPathRefs(ctx, tx, candidates)
 	if err != nil {
 		return nil, err
@@ -331,11 +324,13 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 		// still uses stays on disk.
 		shared := !row.path.Valid || row.path.String == ""
 		if !shared {
-			refs[row.path.String]--
-			shared = refs[row.path.String] > 0
-		}
-		if !shared {
-			remaining -= row.size
+			ref := refs[row.path.String]
+			ref.count--
+			refs[row.path.String] = ref
+			shared = ref.count > 0
+			if !shared {
+				remaining -= ref.size
+			}
 		}
 		deleted = append(deleted, row)
 	}
@@ -368,10 +363,18 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	return deleted, nil
 }
 
+// pathRef is one shared file's reference count and the size the catalog
+// total counts for it (MAX file_size over its rows, as in catalogBytesQuery).
+type pathRef struct {
+	count int64
+	size  int64
+}
+
 // batchPathRefs counts, for each distinct non-empty path in candidates, how
-// many downloads rows reference it.
-func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (map[string]int64, error) {
-	refs := map[string]int64{}
+// many downloads rows reference it and the size the catalog total counts
+// for that path.
+func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (map[string]pathRef, error) {
+	refs := map[string]pathRef{}
 	seen := map[string]bool{}
 	var paths []any
 	for _, row := range candidates {
@@ -388,18 +391,18 @@ func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (ma
 	for i := range paths {
 		placeholders[i] = "?"
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT file_path,COUNT(*) FROM downloads WHERE file_path IN (`+strings.Join(placeholders, ",")+`) GROUP BY file_path`, paths...)
+	rows, err := tx.QueryContext(ctx, `SELECT file_path,COUNT(*),MAX(COALESCE(file_size,0)) FROM downloads WHERE file_path IN (`+strings.Join(placeholders, ",")+`) GROUP BY file_path`, paths...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var path string
-		var count int64
-		if err := rows.Scan(&path, &count); err != nil {
+		var ref pathRef
+		if err := rows.Scan(&path, &ref.count, &ref.size); err != nil {
 			return nil, err
 		}
-		refs[path] = count
+		refs[path] = ref
 	}
 	return refs, rows.Err()
 }

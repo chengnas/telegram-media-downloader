@@ -30,6 +30,11 @@ All notable changes to this project are documented here. The format is based on 
 - The per-group gallery no longer accepts `limit=-1` (unbounded); it is capped at 500.
 - The backup settings translations are now complete in English, Thai and Indonesian as well as Simplified Chinese (74 keys were Chinese-only).
 - The bottom status bar no longer starts with a hard-coded Chinese label; it is localised and refreshes on language change.
+- **Remaining space now reports the binding limit.** `GET /api/space` returns `filesystem` as the source when free disk space, not the configured cap, is the smaller value, instead of always saying the cap; the tooltip follows the same source. Used space is `max(catalogued size, on-disk usage of the downloads directory)`, so `.part` files and uncatalogued files in the downloads directory count too (thumbnails and seekbar caches outside it do not; they still affect free space).
+- **Pre-update snapshots are pruned only after the new snapshot verifies.** Previously the old `db-pre-update-*` snapshots were trimmed before verification, so a failed update could destroy the oldest backup before the new one was proven usable.
+- **A shared file is now deducted at its counted size during rotation.** The rotator counted each distinct path once at `MAX(file_size)` but deducted the last deleted row's own size; it now deducts the counted size, so a shared path no longer causes extra rows to be deleted.
+- **Stale space values can no longer overwrite fresh ones.** The catalog/disk-usage cache is guarded by an epoch, so a load started before invalidation cannot write its old value back after a fresh value is cached; the status bar also drops HTTP and WebSocket updates that are older than the latest sequence.
+- Thai and Indonesian translations are now complete: the remaining 164 Thai and 122 Indonesian strings that were English placeholders (including the remaining-space and backup-provider strings) are translated, and one garbled Chinese FTP help text is fixed.
 - Database errors in forward, processing history, update and seekbar paths are now logged instead of silently swallowed.
 - `RunMigrations` is split into recorded steps (`tgdl_schema_migrations`); `forwardToRoute` is split into direct / download-fallback / upload steps.
 ### Performance

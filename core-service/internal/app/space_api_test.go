@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/backup"
@@ -25,6 +26,39 @@ func TestCatalogBytesCacheInvalidatesOnMutation(t *testing.T) {
 	a.invalidateCatalogBytes()
 	if fresh, err := a.catalogBytes(ctx); err != nil || fresh != 8 {
 		t.Fatalf("fresh total = %d, %v", fresh, err)
+	}
+}
+
+func TestSpaceUsedCountsOnDiskFiles(t *testing.T) {
+	a, _ := socketTestApp(t)
+	if err := os.MkdirAll(a.downloadsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rotationRow(t, a, 1, 1, "one.bin")
+	// A 100-byte in-progress .part file and a 50-byte file the catalog
+	// never saw: both occupy disk the catalog total misses.
+	if err := os.WriteFile(filepath.Join(a.downloadsDir, ".tgdl-one.bin.part"), make([]byte, 100), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.downloadsDir, "stray.bin"), make([]byte, 50), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setDiskRotation(t, a, false, "1000B", nil)
+	w := httptest.NewRecorder()
+	a.handleAPISpace(w, httptest.NewRequest("GET", "/api/space", nil))
+	var v map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	// Catalog says 4 (a row with no file on disk); the disk holds 150
+	// (.part + stray), so used is max(4, 150) = 150 — not the sum, which
+	// would double-count catalogued files that are on disk — and the
+	// remaining under a 1000-byte cap is 850.
+	if v["usedBytes"] != float64(150) || v["remaining"] != float64(850) {
+		t.Fatalf("used/remaining = %v/%v, want 150/850 (%v)", v["usedBytes"], v["remaining"], v)
+	}
+	if v["diskUsageBytes"] != float64(150) {
+		t.Fatalf("diskUsageBytes = %v, want 150", v["diskUsageBytes"])
 	}
 }
 
@@ -62,6 +96,14 @@ func TestSpaceRulesAndChanges(t *testing.T) {
 	code, v = get()
 	if code != 200 || v["remaining"] != float64(0) {
 		t.Fatalf("clamp: %d %v", code, v)
+	}
+	// A cap larger than the disk leaves the disk as the binding limit:
+	// the source must say "filesystem" and remaining is the free space,
+	// not "limit" with a cap-derived number.
+	setDiskRotation(t, a, false, "100TB", nil)
+	code, v = get()
+	if code != 200 || v["source"] != "filesystem" || v["remaining"] != float64(free) {
+		t.Fatalf("disk-bound: %d %v free=%d", code, v, free)
 	}
 	setDiskRotation(t, a, false, "", nil)
 	a.downloadsDir += "/missing"

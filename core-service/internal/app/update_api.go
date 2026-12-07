@@ -271,6 +271,12 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 		_ = os.Remove(backup["path"].(string))
 		return fail(&updateError{code: "BACKUP_VERIFY_FAILED", msg: "Pre-update snapshot verification failed: " + err.Error() + ". The bad snapshot has been deleted; please retry once you've inspected disk health."})
 	}
+	// Prune only once the new snapshot is verified: pruning inside
+	// snapshotForUpdate deleted old snapshots before the replacement was
+	// proven good, so a failed verification left fewer backups than before.
+	if err := pruneUpdateSnapshots(filepath.Join(a.dataDir, "backups")); err != nil {
+		a.logf("update snapshot prune failed: %v", err)
+	}
 	// Record and announce before watchtower stops this container.
 	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO update_history(from_version,started_at,status,backup_path,backup_bytes) VALUES(?,?,'triggered',?,?)`,
 		from, time.Now().UnixMilli(), backup["path"], backup["sizeBytes"]); err != nil {
@@ -380,19 +386,29 @@ func (a *App) snapshotForUpdate(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if entries, err := os.ReadDir(dir); err == nil {
-		var names []string
-		for _, entry := range entries {
-			if updateSnapshotName.MatchString(entry.Name()) {
-				names = append(names, entry.Name())
-			}
-		}
-		sort.Sort(sort.Reverse(sort.StringSlice(names)))
-		for _, old := range names[min(len(names), envInt("UPDATE_BACKUP_KEEP", 5)):] {
-			_ = os.Remove(filepath.Join(dir, old))
+	return map[string]any{"path": dst, "sizeBytes": info.Size()}, nil
+}
+
+// pruneUpdateSnapshots keeps the newest UPDATE_BACKUP_KEEP pre-update
+// snapshots (default 5) and removes the rest. It runs only after the new
+// snapshot has been verified, so a failed verification never costs an old
+// backup: the bad new snapshot is deleted and the previous ones are intact.
+func pruneUpdateSnapshots(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, entry := range entries {
+		if updateSnapshotName.MatchString(entry.Name()) {
+			names = append(names, entry.Name())
 		}
 	}
-	return map[string]any{"path": dst, "sizeBytes": info.Size()}, nil
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	for _, old := range names[min(len(names), envInt("UPDATE_BACKUP_KEEP", 5)):] {
+		_ = os.Remove(filepath.Join(dir, old))
+	}
+	return nil
 }
 
 func verifyUpdateSnapshot(ctx context.Context, path string) error {

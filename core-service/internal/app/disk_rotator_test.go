@@ -213,6 +213,39 @@ func TestDiskRotatorDeletesOldestUnprotectedUntilUnderCap(t *testing.T) {
 	}
 }
 
+func TestDiskRotatorSharedPathDeductsCountedSize(t *testing.T) {
+	a, _ := socketTestApp(t)
+	ctx := context.Background()
+	rescueFile(t, a, "shared.bin")
+	rescueFile(t, a, "other.bin")
+	rotationRow(t, a, 1, 10, "shared.bin")
+	rotationRow(t, a, 2, 9, "shared.bin")
+	rotationRow(t, a, 3, 1, "other.bin")
+	// Rows sharing one file can record different sizes (a stale row, a
+	// per-row integrity fix). The catalog counts the file once at
+	// MAX(100,0)=100, plus 4 for other.bin = 104.
+	if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=100 WHERE id=1; UPDATE downloads SET file_size=0 WHERE id=2; UPDATE downloads SET file_size=4 WHERE id=3`); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := a.catalogBytes(ctx); err != nil || total != 104 {
+		t.Fatalf("catalogBytes=%d err=%v", total, err)
+	}
+	// Deleting rows 1+2 frees the shared file (100 bytes), leaving 4 under
+	// the 50-byte cap, so row 3 must survive. Deducting the last deleted
+	// row's own size (0) instead left the total at 104 and deleted row 3 too.
+	setDiskRotation(t, a, true, "50B", nil)
+	res, _, err := a.sweepDiskRotator(ctx)
+	if err != nil || res != (diskRotatorResult{Before: 104, Deleted: 2, After: 4, CapBytes: 50}) {
+		t.Fatalf("sweep %+v %v", res, err)
+	}
+	if rowCount(t, a, "id=3") != 1 || !exists(filepath.Join(a.downloadsDir, "other.bin")) {
+		t.Fatal("row 3 / other.bin deleted although the sweep was already under the cap")
+	}
+	if exists(filepath.Join(a.downloadsDir, "shared.bin")) {
+		t.Fatal("shared.bin outlived its last row")
+	}
+}
+
 func TestDiskRotatorMaxDeletesIsHardCap(t *testing.T) {
 	a, _ := socketTestApp(t)
 	for id := 1; id <= 6; id++ {
