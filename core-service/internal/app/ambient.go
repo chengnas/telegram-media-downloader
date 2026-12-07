@@ -89,6 +89,8 @@ func (a *App) pushStats(ctx context.Context) error {
 	if info, err := a.remainingSpace(ctx); err == nil {
 		payload["remaining"] = info.Remaining
 		payload["remainingSource"] = info.Source
+	} else {
+		payload["remainingUnavailable"] = true
 	}
 	a.hub.Broadcast(ws.Event{Type: "stats_push", Payload: payload})
 	return nil

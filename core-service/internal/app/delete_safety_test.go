@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -110,6 +111,77 @@ func TestDeleteSharedFileKeepsRemainingOwner(t *testing.T) {
 	}
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatalf("last owner's media remains: %v", err)
+	}
+}
+
+func TestCleanupRetainsFileWithSymlinkOwner(t *testing.T) {
+	a, _ := socketTestApp(t)
+	file := rescueFile(t, a, "target.bin")
+	if err := os.Symlink("target.bin", filepath.Join(a.downloadsDir, "alias.bin")); err != nil {
+		t.Skip(err)
+	}
+	rotationRow(t, a, 1, 1, "alias.bin")
+	if _, err := a.db.Writer.Exec(`INSERT INTO tgdl_file_cleanup(path) VALUES('target.bin')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.drainFileCleanup(context.Background()); err != nil {
+		t.Fatalf("retaining an ambiguous owner should succeed: %v", err)
+	}
+	if !exists(file) || rowCount(t, a, "id=1") != 1 {
+		t.Fatal("cleanup removed referenced file")
+	}
+	var pending int
+	if err := a.db.Reader.QueryRow(`SELECT COUNT(*) FROM tgdl_file_cleanup`).Scan(&pending); err != nil || pending != 1 {
+		t.Fatalf("pending=%d err=%v", pending, err)
+	}
+}
+
+func TestCleanupDirectoryAndSpecialTargets(t *testing.T) {
+	for _, kind := range []string{"empty directory", "nonempty directory", "symlink", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			target := filepath.Join(a.downloadsDir, "target")
+			switch kind {
+			case "empty directory", "nonempty directory":
+				if err := os.Mkdir(target, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "nonempty directory" {
+					if err := os.WriteFile(filepath.Join(target, "child"), []byte("keep"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "symlink":
+				if err := os.Symlink(t.TempDir(), target); err != nil {
+					t.Skip(err)
+				}
+			case "fifo":
+				if err := exec.Command("mkfifo", target).Run(); err != nil {
+					t.Skip(err)
+				}
+			}
+			if _, err := a.db.Writer.Exec(`INSERT INTO tgdl_file_cleanup(path) VALUES('target')`); err != nil {
+				t.Fatal(err)
+			}
+			err := a.drainFileCleanup(context.Background())
+			_, statErr := os.Lstat(target)
+			var pending int
+			if queryErr := a.db.Reader.QueryRow(`SELECT COUNT(*) FROM tgdl_file_cleanup`).Scan(&pending); queryErr != nil {
+				t.Fatal(queryErr)
+			}
+			if kind == "empty directory" {
+				if err != nil || !os.IsNotExist(statErr) || pending != 0 {
+					t.Fatalf("empty directory: cleanup=%v stat=%v pending=%d", err, statErr, pending)
+				}
+			} else if err == nil || statErr != nil || pending != 1 {
+				t.Fatalf("retained target: cleanup=%v stat=%v pending=%d", err, statErr, pending)
+			}
+			if kind == "nonempty directory" {
+				if _, err := os.Stat(filepath.Join(target, "child")); err != nil {
+					t.Fatalf("directory contents lost: %v", err)
+				}
+			}
+		})
 	}
 }
 

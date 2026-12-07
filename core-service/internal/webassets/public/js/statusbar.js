@@ -73,7 +73,7 @@ function applyMonitor(mon) {
     }
 }
 
-function _applyStatsToBar(stats) {
+function _applyStatsToBar(stats, spaceSeq = ++spaceSequence) {
     if (!stats) return;
     // A field missing from the payload keeps its last value: the periodic
     // `stats_push` carries files + disk only, and used to reset the chat
@@ -90,7 +90,9 @@ function _applyStatsToBar(stats) {
     // fetch cannot overwrite each other out of order: whichever claims
     // the newest sequence wins (see applySpace).
     if (Number.isFinite(stats.remaining) && stats.remaining >= 0) {
-        applySpace(stats.remaining, stats.remainingSource, ++spaceSequence);
+        applySpace(stats.remaining, stats.remainingSource, spaceSeq);
+    } else if (stats.remainingUnavailable && spaceSeq === spaceSequence) {
+        showSpaceUnavailable();
     }
 }
 
@@ -99,10 +101,11 @@ async function refreshStats() {
     // than the response will be: drop the HTTP result instead of letting
     // it paint older numbers over the push.
     const sequence = ++statsSequence;
+    const spaceSeq = ++spaceSequence;
     try {
         const stats = await api.get('/api/stats').catch(() => null);
         if (sequence !== statsSequence) return;
-        _applyStatsToBar(stats);
+        _applyStatsToBar(stats, spaceSeq);
     } catch {
         /* keep last values */
     }
@@ -226,7 +229,14 @@ function applySpace(remaining, source, seq) {
 }
 function paintSpace(el, remaining, source) {
     el.textContent = `${i18nT('header.space_remaining', 'Remaining')} ${formatBytes(remaining)}`;
-    el.title = source === 'limit' ? i18nT('header.space_limit', 'Remaining under configured limit') : i18nT('header.space_filesystem', 'Available on download volume');
+    el.title = source === 'limit' ? i18nT('header.space_estimate', 'Estimated remaining under the configured limit; cached scans can miss recent changes, and physical disk space may be lower.') : i18nT('header.space_filesystem', 'Available on download volume');
+}
+
+function showSpaceUnavailable() {
+    const el = $('engine-space');
+    if (!el) return;
+    el.textContent = `${i18nT('header.space_remaining', 'Remaining')} --`;
+    el.title = i18nT('header.space_unavailable', 'Space unavailable');
 }
 
 async function refreshSpace() {
@@ -241,8 +251,7 @@ async function refreshSpace() {
         applySpace(value.remaining, value.source, sequence);
     } catch {
         if (sequence === spaceSequence) {
-            el.textContent = `${i18nT('header.space_remaining', 'Remaining')} --`;
-            el.title = i18nT('header.space_unavailable', 'Space unavailable');
+            showSpaceUnavailable();
         }
     }
 }

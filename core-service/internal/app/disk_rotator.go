@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -136,6 +139,7 @@ type rotatedRow struct {
 	id    int64
 	group string
 	path  sql.NullString
+	size  int64
 }
 
 // sweepDiskRotator runs one pass. It returns ok=false when rotation is off
@@ -181,7 +185,8 @@ func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool
 		return diskRotatorResult{}, false, nil
 	}
 	result := diskRotatorResult{CapBytes: set.capBytes}
-	if result.Before, err = a.catalogBytes(ctx); err != nil {
+	var carry map[string]carriedPath
+	if result.Before, carry, err = a.rotatorBytes(ctx); err != nil {
 		return result, true, err
 	}
 	result.After = result.Before
@@ -193,10 +198,13 @@ func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool
 	if err := a.mediaWritable(ctx); err != nil {
 		return result, true, err
 	}
+	if err := a.drainRotationCleanup(ctx); err != nil {
+		return result, true, err
+	}
 	total, budget := result.Before, set.maxDeletes
 	var cleanupErr error
 	for total > set.capBytes && budget > 0 {
-		rows, err := a.rotateBatch(ctx, &total, set.capBytes, min(set.batch, budget))
+		rows, err := a.rotateBatchWithCarry(ctx, &total, set.capBytes, min(set.batch, budget), carry)
 		if err != nil {
 			return result, true, errors.Join(err, cleanupErr)
 		}
@@ -205,7 +213,7 @@ func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool
 		}
 		result.Deleted += len(rows)
 		budget -= len(rows)
-		cleanupErr = errors.Join(cleanupErr, a.drainFileCleanup(ctx), a.library.CleanDerived(ctx))
+		cleanupErr = errors.Join(cleanupErr, a.drainRotationCleanup(ctx), a.library.CleanDerived(ctx))
 		events := make([]ws.Event, 0, len(rows))
 		for _, row := range rows {
 			var path any
@@ -215,18 +223,35 @@ func (a *App) sweepDiskRotatorPass(ctx context.Context) (diskRotatorResult, bool
 			events = append(events, ws.Event{Type: "file_deleted", Flat: true, Payload: map[string]any{"id": row.id, "groupId": row.group, "path": path, "source": "disk_rotator"}})
 		}
 		a.hub.BroadcastBatch(events)
+		if cleanupErr != nil {
+			break // A deferred unlink did not free the bytes we counted.
+		}
 	}
 	if result.Deleted > 0 {
 		// The sweep deleted rows: the cached total predates them.
 		a.invalidateCatalogBytes()
 	}
-	if result.After, err = a.catalogBytes(ctx); err != nil {
+	if result.After, _, err = a.rotatorBytes(ctx); err != nil {
 		result.After = total
 	}
 	if result.Deleted > 0 {
 		a.broadcastStatsUpdate(ctx)
 	}
 	return result, true, cleanupErr
+}
+
+func (a *App) drainRotationCleanup(ctx context.Context) error {
+	if err := a.drainFileCleanup(ctx); err != nil {
+		return fmt.Errorf("disk rotation paused while cleanup is pending: %w", err)
+	}
+	var pending int
+	if err := a.db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM tgdl_file_cleanup`).Scan(&pending); err != nil {
+		return err
+	}
+	if pending != 0 {
+		return errors.New("disk rotation paused: cleanup targets were retained")
+	}
+	return nil
 }
 
 func (a *App) catalogBytes(ctx context.Context) (int64, error) {
@@ -261,11 +286,64 @@ const catalogBytesQuery = `SELECT COALESCE(SUM(size),0) FROM (SELECT MAX(COALESC
 // until *total drops to capBytes or limit rows are gone. Selecting inside the
 // transaction means a pin or rescue that commits first always wins.
 //
-// Shared files are resolved with one GROUP BY over the candidates' paths
-// (not one EXISTS per row), and the row deletes and cleanup-outbox inserts
-// are single batched statements, so a sweep of N rows costs O(1) round
-// trips instead of O(N).
+// Path sizes include all references, including protected rows. Deletes and
+// cleanup-outbox inserts remain batched.
 func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, limit int) ([]rotatedRow, error) {
+	return a.rotateBatchWithCarry(ctx, total, capBytes, limit, map[string]carriedPath{})
+}
+
+type carriedPath struct {
+	size   int64
+	counts map[int64]int
+}
+
+// Rebuild retained sizes on every pass, including after a restart. A
+// surviving row can understate a file after its larger reference is removed.
+// Only files safely opened inside the root supplement catalog accounting.
+func (a *App) rotatorBytes(ctx context.Context) (int64, map[string]carriedPath, error) {
+	rows, err := a.db.Reader.QueryContext(ctx, `SELECT file_path,COALESCE(file_size,0),COUNT(*) FROM downloads WHERE file_path IS NOT NULL AND file_path<>'' GROUP BY file_path,COALESCE(file_size,0)`)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	refs := map[string]map[int64]int{}
+	for rows.Next() {
+		var path string
+		var size int64
+		var count int
+		if err := rows.Scan(&path, &size, &count); err != nil {
+			return 0, nil, err
+		}
+		if refs[path] == nil {
+			refs[path] = map[int64]int{}
+		}
+		refs[path][size] = count
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	var total int64
+	carry := map[string]carriedPath{}
+	for path, counts := range refs {
+		if err := rotationPathSafe(a.downloadsDir, path); err != nil {
+			return 0, nil, err
+		}
+		var recorded int64
+		for size := range counts {
+			recorded = max(recorded, size)
+		}
+		actual := a.rotatorFileSize(path)
+		total += max(recorded, actual)
+		carry[path] = carriedPath{size: actual, counts: counts}
+	}
+	return total, carry, nil
+}
+
+func (a *App) rotateBatchWithCarry(ctx context.Context, total *int64, capBytes int64, limit int, carry map[string]carriedPath) ([]rotatedRow, error) {
+	_, snapshot, err := a.rotatorBytes(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := a.db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -274,7 +352,23 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	if _, err = tx.ExecContext(ctx, `UPDATE tgdl_file_cleanup SET path=path WHERE 0`); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT d.id,COALESCE(d.group_id,''),d.file_path FROM downloads d
+	paths, err := queryPaths(ctx, tx, `SELECT DISTINCT file_path FROM downloads WHERE file_path IS NOT NULL AND file_path<>''`)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) != len(snapshot) {
+		return nil, errors.New("disk rotation paused: catalog paths changed during safety check")
+	}
+	for _, path := range paths {
+		if _, ok := snapshot[path]; !ok {
+			return nil, errors.New("disk rotation paused: catalog paths changed during safety check")
+		}
+	}
+	var remaining int64
+	if err = tx.QueryRowContext(ctx, catalogBytesQuery).Scan(&remaining); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT d.id,COALESCE(d.group_id,''),d.file_path,COALESCE(d.file_size,0) FROM downloads d
 		WHERE d.pinned=0 AND d.rescued_at IS NULL
 		  AND NOT EXISTS(SELECT 1 FROM tgdl_ingest_files i WHERE i.path=REPLACE(d.file_path,char(92),'/'))
 		ORDER BY d.created_at ASC, d.id ASC LIMIT ?`, limit)
@@ -284,7 +378,7 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	var candidates []rotatedRow
 	for rows.Next() {
 		var row rotatedRow
-		if err = rows.Scan(&row.id, &row.group, &row.path); err != nil {
+		if err = rows.Scan(&row.id, &row.group, &row.path, &row.size); err != nil {
 			break
 		}
 		candidates = append(candidates, row)
@@ -292,18 +386,33 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	// Reference counts for the candidates' paths, in one query. The count
-	// includes the candidate rows themselves; each deletion below
-	// decrements it, so a file counts as shared until its last row is gone.
-	// The size is the same MAX(file_size) the catalog total counts for the
-	// path: rows sharing a file can record different sizes (a stale row, a
-	// per-row integrity fix), and deducting the last deleted row's own
-	// size would under-count the freed bytes and keep deleting past the cap.
-	refs, err := batchPathRefs(ctx, tx, candidates)
-	if err != nil {
-		return nil, err
+	// Include carried paths even when they are not candidates in this batch.
+	refCandidates := append([]rotatedRow(nil), candidates...)
+	for path := range snapshot {
+		refCandidates = append(refCandidates, rotatedRow{path: sql.NullString{String: path, Valid: true}})
 	}
-	remaining := *total
+	refs := map[string]*pathRef{}
+	for len(refCandidates) > 0 {
+		n := min(500, len(refCandidates))
+		batchRefs, err := batchPathRefs(ctx, tx, refCandidates[:n])
+		if err != nil {
+			return nil, err
+		}
+		for path, ref := range batchRefs {
+			refs[path] = ref
+		}
+		refCandidates = refCandidates[n:]
+	}
+	// Keep only snapshots whose references have not changed since our last
+	// transaction. Bound retained accounting by the file's current size.
+	for path, old := range snapshot {
+		ref := refs[path]
+		if !samePathCounts(ref.counts, old.counts) {
+			return nil, errors.New("disk rotation paused: catalog references changed during safety check")
+		}
+		ref.retained = old.size
+		remaining += max(int64(0), ref.retained-ref.max())
+	}
 	var deleted []rotatedRow
 	var deleteIDs []int64
 	var cleanupPaths []string
@@ -320,17 +429,14 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 			cleanupPaths = append(cleanupPaths, row.path.String)
 		}
 		deleteIDs = append(deleteIDs, row.id)
-		// A row without a file frees nothing, and a file another row
-		// still uses stays on disk.
-		shared := !row.path.Valid || row.path.String == ""
-		if !shared {
+		if row.path.Valid && row.path.String != "" {
 			ref := refs[row.path.String]
-			ref.count--
-			refs[row.path.String] = ref
-			shared = ref.count > 0
-			if !shared {
-				remaining -= ref.size
+			before := max(ref.max(), ref.retained)
+			ref.counts[row.size]--
+			if ref.empty() {
+				ref.retained = 0
 			}
+			remaining += max(ref.max(), ref.retained) - before
 		}
 		deleted = append(deleted, row)
 	}
@@ -359,29 +465,113 @@ func (a *App) rotateBatch(ctx context.Context, total *int64, capBytes int64, lim
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	for path := range carry {
+		delete(carry, path)
+	}
+	for path, ref := range refs {
+		if ref.retained > ref.max() && !ref.empty() {
+			counts := make(map[int64]int)
+			for size, count := range ref.counts {
+				if count > 0 {
+					counts[size] = count
+				}
+			}
+			carry[path] = carriedPath{size: ref.retained, counts: counts}
+		}
+	}
 	*total = remaining
 	return deleted, nil
 }
 
-// pathRef is one shared file's reference count and the size the catalog
-// total counts for it (MAX file_size over its rows, as in catalogBytesQuery).
+// pathRef tracks the sizes of all rows referencing a candidate path.
+// sizes are ordered descending and counts include protected references.
 type pathRef struct {
-	count int64
-	size  int64
+	sizes    []int64
+	counts   map[int64]int
+	index    int
+	retained int64
 }
 
-// batchPathRefs counts, for each distinct non-empty path in candidates, how
-// many downloads rows reference it and the size the catalog total counts
-// for that path.
-func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (map[string]pathRef, error) {
-	refs := map[string]pathRef{}
-	seen := map[string]bool{}
+func samePathCounts(a, b map[int64]int) bool {
+	for size, count := range a {
+		if count != b[size] {
+			return false
+		}
+	}
+	for size, count := range b {
+		if count != a[size] {
+			return false
+		}
+	}
+	return true
+}
+
+func (ref *pathRef) empty() bool {
+	for _, count := range ref.counts {
+		if count > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Restrict rotation to canonical top-level names. Nested paths, symlinks and
+// hard links can alias another row, so they require manual investigation.
+func rotationPathSafe(root, path string) error {
+	name, err := mediaName(path)
+	if err != nil || name != path || filepath.Base(name) != name {
+		return fmt.Errorf("disk rotation paused: ambiguous path %q", path)
+	}
+	info, err := os.Lstat(filepath.Join(root, name))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("disk rotation paused: inspect %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("disk rotation paused: non-regular file %q", path)
+	}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return fmt.Errorf("disk rotation paused: cannot verify links for %q", path)
+	}
+	n := v.FieldByName("Nlink")
+	if !n.IsValid() || !n.CanUint() || n.Uint() != 1 {
+		return fmt.Errorf("disk rotation paused: cannot exclude hard links for %q", path)
+	}
+	return nil
+}
+
+func (a *App) rotatorFileSize(path string) int64 {
+	info, err := os.Lstat(filepath.Join(a.downloadsDir, path))
+	if err != nil || !info.Mode().IsRegular() {
+		return 0
+	}
+	return info.Size()
+}
+
+func (ref *pathRef) max() int64 {
+	for ref.index < len(ref.sizes) && ref.counts[ref.sizes[ref.index]] == 0 {
+		ref.index++
+	}
+	if ref.index == len(ref.sizes) {
+		return 0
+	}
+	return ref.sizes[ref.index]
+}
+
+func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (map[string]*pathRef, error) {
+	refs := map[string]*pathRef{}
 	var paths []any
 	for _, row := range candidates {
-		if !row.path.Valid || row.path.String == "" || seen[row.path.String] {
+		if !row.path.Valid || row.path.String == "" || refs[row.path.String] != nil {
 			continue
 		}
-		seen[row.path.String] = true
+		refs[row.path.String] = &pathRef{counts: map[int64]int{}}
 		paths = append(paths, row.path.String)
 	}
 	if len(paths) == 0 {
@@ -391,18 +581,21 @@ func batchPathRefs(ctx context.Context, tx *sql.Tx, candidates []rotatedRow) (ma
 	for i := range paths {
 		placeholders[i] = "?"
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT file_path,COUNT(*),MAX(COALESCE(file_size,0)) FROM downloads WHERE file_path IN (`+strings.Join(placeholders, ",")+`) GROUP BY file_path`, paths...)
+	rows, err := tx.QueryContext(ctx, `SELECT file_path,COALESCE(file_size,0),COUNT(*) FROM downloads WHERE file_path IN (`+strings.Join(placeholders, ",")+`) GROUP BY file_path,COALESCE(file_size,0) ORDER BY file_path,COALESCE(file_size,0) DESC`, paths...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var path string
-		var ref pathRef
-		if err := rows.Scan(&path, &ref.count, &ref.size); err != nil {
+		var size int64
+		var count int
+		if err := rows.Scan(&path, &size, &count); err != nil {
 			return nil, err
 		}
-		refs[path] = ref
+		ref := refs[path]
+		ref.sizes = append(ref.sizes, size)
+		ref.counts[size] = count
 	}
 	return refs, rows.Err()
 }

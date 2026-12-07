@@ -536,102 +536,167 @@ func (l *Library) existing(ctx context.Context, item Item, where string, args ..
 }
 
 func (l *Library) reuse(ctx context.Context, item Item, where string, args ...any) (Record, bool, error) {
-	// The identity index eliminates filename scans. A verified size/mtime hash
-	// cache avoids rereading multi-gigabyte media for every forwarded message.
-	rows, err := l.reader.QueryContext(ctx, `WITH candidates AS (
+	// Bound the metadata held in memory and release the read snapshot before
+	// reading any file. Keyset pagination avoids skipping later candidates.
+	const batchSize = 64
+	type reuseMetadata struct {
+		path                         string
+		cachedHash, minHash, maxHash sql.NullString
+	}
+	var afterPath string
+	first := true
+	for {
+		queryArgs := append(append([]any(nil), args...), first, afterPath, batchSize)
+		rows, err := l.reader.QueryContext(ctx, `WITH candidates AS (
         SELECT DISTINCT d.file_path FROM downloads d
         WHERE d.status='completed' AND d.file_path IS NOT NULL AND (`+where+`)
-    ) SELECT d.file_path,NULL,v.size,v.mtime_ns,v.sha256,v.fingerprint,
+          AND (? OR d.file_path > ?)
+        ORDER BY d.file_path LIMIT ?
+    ) SELECT d.file_path,v.sha256,
         (SELECT min(lower(o.file_hash)) FROM downloads o WHERE o.file_path=d.file_path AND o.file_hash<>''),
         (SELECT max(lower(o.file_hash)) FROM downloads o WHERE o.file_path=d.file_path AND o.file_hash<>'')
-        FROM candidates d LEFT JOIN tgdl_verified_media v ON v.path=d.file_path`, args...)
-	if err != nil {
-		return Record{}, false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var path string
-		var storedHash, cachedHash, cachedFingerprint, minHash, maxHash sql.NullString
-		var size, mtime sql.NullInt64
-		if err := rows.Scan(&path, &storedHash, &size, &mtime, &cachedHash, &cachedFingerprint, &minHash, &maxHash); err != nil {
+        FROM candidates d LEFT JOIN tgdl_verified_media v ON v.path=d.file_path ORDER BY d.file_path`, queryArgs...)
+		if err != nil {
 			return Record{}, false, err
 		}
-		f, info, err := l.open(path)
-		if err != nil {
-			// Unreadable, non-regular and root-escaping historical entries are
-			// never dedup evidence. Another valid candidate can still win.
-			continue
-		}
-		if info.Size() != item.Identity.Size {
-			f.Close()
-			continue
-		}
-		fingerprint, err := fileFingerprint(f, info)
-		if err != nil {
-			f.Close()
-			return Record{}, false, err
-		}
-		sum := cachedHash.String
-		if fingerprint == "" || fingerprint != cachedFingerprint.String || !cachedHash.Valid || !size.Valid || !mtime.Valid || size.Int64 != info.Size() || mtime.Int64 != info.ModTime().UnixNano() {
-			h := sha256.New()
-			buf := make([]byte, 1<<20)
-			for {
-				if err = ctx.Err(); err != nil {
-					break
-				}
-				var n int
-				n, err = f.Read(buf)
-				if n > 0 {
-					_, _ = h.Write(buf[:n])
-				}
-				if err != nil {
-					break
-				}
-			}
-			if err != nil && err != io.EOF {
-				f.Close()
+		var batch []reuseMetadata
+		for rows.Next() {
+			var m reuseMetadata
+			if err := rows.Scan(&m.path, &m.cachedHash, &m.minHash, &m.maxHash); err != nil {
+				rows.Close()
 				return Record{}, false, err
 			}
-			after, err := f.Stat()
+			batch = append(batch, m)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return Record{}, false, err
+		}
+		if err := rows.Close(); err != nil {
+			return Record{}, false, err
+		}
+		if len(batch) == 0 {
+			return Record{}, false, nil
+		}
+		afterPath, first = batch[len(batch)-1].path, false
+		for _, m := range batch {
+			path, cachedHash, minHash, maxHash := m.path, m.cachedHash, m.minHash, m.maxHash
+			f, info, err := l.open(path)
+			if err != nil {
+				// Unreadable, non-regular and root-escaping historical entries are
+				// never dedup evidence. Another valid candidate can still win.
+				continue
+			}
+			if info.Size() != item.Identity.Size {
+				f.Close()
+				continue
+			}
+			fingerprint, err := fileFingerprint(f, info)
 			if err != nil {
 				f.Close()
 				return Record{}, false, err
 			}
-			afterStamp, stampErr := fileFingerprint(f, after)
-			if stampErr != nil {
-				f.Close()
-				return Record{}, false, stampErr
+			var sum string
+			{
+				h := sha256.New()
+				buf := make([]byte, 1<<20)
+				for {
+					if err = ctx.Err(); err != nil {
+						break
+					}
+					var n int
+					n, err = f.Read(buf)
+					if n > 0 {
+						_, _ = h.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				if err != nil && err != io.EOF {
+					f.Close()
+					return Record{}, false, err
+				}
+				after, err := f.Stat()
+				if err != nil {
+					f.Close()
+					return Record{}, false, err
+				}
+				afterStamp, stampErr := fileFingerprint(f, after)
+				if stampErr != nil {
+					f.Close()
+					return Record{}, false, stampErr
+				}
+				if !sameMedia(info, after) || fingerprint != afterStamp {
+					f.Close()
+					continue
+				}
+				sum = hex.EncodeToString(h.Sum(nil))
 			}
-			if !sameMedia(info, after) || fingerprint != afterStamp {
-				f.Close()
+			f.Close()
+			if cachedHash.Valid && cachedHash.String != "" && !strings.EqualFold(cachedHash.String, sum) {
 				continue
 			}
-			sum = hex.EncodeToString(h.Sum(nil))
+			if (minHash.Valid && minHash.String != sum) || (maxHash.Valid && maxHash.String != sum) {
+				continue
+			}
+			record, err := l.register(ctx, item, candidate{path: path, sha256: sum, info: info, fingerprint: fingerprint}, true)
+			if errors.Is(err, errCandidateChanged) {
+				continue
+			}
+			return record, err == nil, err
 		}
-		f.Close()
-		if (storedHash.Valid && storedHash.String != "" && !strings.EqualFold(storedHash.String, sum)) || (cachedHash.Valid && cachedHash.String != "" && !strings.EqualFold(cachedHash.String, sum)) {
-			continue
+		if len(batch) < batchSize {
+			return Record{}, false, nil
 		}
-		if (minHash.Valid && minHash.String != sum) || (maxHash.Valid && maxHash.String != sum) {
-			continue
-		}
-		record, err := l.register(ctx, item, candidate{path: path, sha256: sum, info: info, fingerprint: fingerprint}, true)
-		if errors.Is(err, errCandidateChanged) {
-			continue
-		}
-		return record, err == nil, err
 	}
-	return Record{}, false, rows.Err()
 }
 
 func (l *Library) register(ctx context.Context, item Item, media candidate, reused bool) (Record, error) {
+	// Hash before acquiring the SQLite write lock. Metadata is only used to
+	// detect observable changes, never as a substitute for reading the bytes.
+	f, info, err := l.open(media.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Record{}, errCandidateChanged
+		}
+		return Record{}, err
+	}
+	fingerprint, stampErr := fileFingerprint(f, info)
+	if stampErr != nil {
+		f.Close()
+		return Record{}, stampErr
+	}
+	if !sameMedia(media.info, info) || (media.fingerprint != "" && media.fingerprint != fingerprint) {
+		f.Close()
+		return Record{}, errCandidateChanged
+	}
+	// Read the bytes again even if all metadata still matches.
+	h := sha256.New()
+	_, hashErr := io.Copy(h, &contextReader{ctx: ctx, r: f})
+	after, statErr := f.Stat()
+	var afterStamp string
+	if statErr == nil {
+		afterStamp, statErr = fileFingerprint(f, after)
+	}
+	f.Close()
+	if hashErr != nil {
+		return Record{}, hashErr
+	}
+	if statErr != nil {
+		return Record{}, statErr
+	}
+	if !sameMedia(info, after) || fingerprint != afterStamp || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), media.sha256) {
+		return Record{}, errCandidateChanged
+	}
+
 	tx, err := l.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return Record{}, err
 	}
 	defer tx.Rollback()
-	// Acquire the write lock before inspecting disk: the deletion outbox uses
-	// this same lock, so a retained path cannot be unlinked before commit.
+	// The cleanup outbox uses this lock too. Reopen under the lock so it
+	// cannot remove the verified path between this check and commit.
 	if _, err := tx.ExecContext(ctx, `UPDATE tgdl_file_cleanup SET path=path WHERE 0`); err != nil {
 		return Record{}, err
 	}
@@ -642,20 +707,37 @@ func (l *Library) register(ctx context.Context, item Item, media candidate, reus
 	if generation != item.generation {
 		return Record{}, ErrSuperseded
 	}
-	f, info, err := l.open(media.path)
+	current, currentInfo, err := l.open(media.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Record{}, errCandidateChanged
 		}
 		return Record{}, err
 	}
-	fingerprint, stampErr := fileFingerprint(f, info)
-	f.Close()
+	currentStamp, stampErr := fileFingerprint(current, currentInfo)
+	current.Close()
 	if stampErr != nil {
 		return Record{}, stampErr
 	}
-	if !sameMedia(media.info, info) || (media.fingerprint != "" && media.fingerprint != fingerprint) {
+	// Identity and change tokens detect ordinary replacements and writes, but
+	// cannot exclude an uncooperative writer that alters bytes undetectably.
+	if !sameMedia(after, currentInfo) || afterStamp != currentStamp {
 		return Record{}, errCandidateChanged
+	}
+	info, fingerprint = currentInfo, currentStamp
+	if reused {
+		var cachedHash, minHash, maxHash sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT sha256 FROM tgdl_verified_media WHERE path=?),
+			(SELECT min(lower(file_hash)) FROM downloads WHERE file_path=? AND file_hash<>''),
+			(SELECT max(lower(file_hash)) FROM downloads WHERE file_path=? AND file_hash<>'')`, media.path, media.path, media.path).Scan(&cachedHash, &minHash, &maxHash); err != nil {
+			return Record{}, err
+		}
+		if (cachedHash.Valid && cachedHash.String != "" && !strings.EqualFold(cachedHash.String, media.sha256)) ||
+			(minHash.Valid && !strings.EqualFold(minHash.String, media.sha256)) ||
+			(maxHash.Valid && !strings.EqualFold(maxHash.String, media.sha256)) {
+			return Record{}, errCandidateChanged
+		}
 	}
 	var previousPath, previousHash sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT file_path,file_hash FROM downloads WHERE group_id=? AND message_id=?`, item.GroupID, item.MessageID).Scan(&previousPath, &previousHash)

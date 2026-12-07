@@ -82,7 +82,7 @@ func TestSpaceRulesAndChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, v := get()
-	if code != 200 || v["source"] != "filesystem" || v["remaining"] != float64(free) {
+	if code != 200 || v["source"] != "filesystem" || v["remaining"] != v["filesystemFree"] {
 		t.Fatalf("filesystem: %d %v free=%d", code, v, free)
 	}
 	rotationRow(t, a, 1, 1, "same.bin")
@@ -97,18 +97,34 @@ func TestSpaceRulesAndChanges(t *testing.T) {
 	if code != 200 || v["remaining"] != float64(0) {
 		t.Fatalf("clamp: %d %v", code, v)
 	}
-	// A cap larger than the disk leaves the disk as the binding limit:
-	// the source must say "filesystem" and remaining is the free space,
-	// not "limit" with a cap-derived number.
+	// A cap larger than the disk is constrained by filesystem free space.
 	setDiskRotation(t, a, false, "100TB", nil)
 	code, v = get()
-	if code != 200 || v["source"] != "filesystem" || v["remaining"] != float64(free) {
-		t.Fatalf("disk-bound: %d %v free=%d", code, v, free)
+	if code != 200 || v["source"] != "filesystem" || v["remaining"] != v["filesystemFree"] || v["capRemaining"].(float64) <= v["remaining"].(float64) {
+		t.Fatalf("large cap: %d %v free=%d", code, v, free)
 	}
 	setDiskRotation(t, a, false, "", nil)
 	a.downloadsDir += "/missing"
 	code, _ = get()
 	if code != 503 {
 		t.Fatalf("missing path: %d", code)
+	}
+}
+
+func TestDiskUsageScanFailureIsNotCached(t *testing.T) {
+	a, _ := socketTestApp(t)
+	if err := os.MkdirAll(a.downloadsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.downloadsDir, "file"), make([]byte, 7), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.diskUsageBytes(ctx); err == nil {
+		t.Fatal("cancelled scan succeeded")
+	}
+	if n, err := a.diskUsageBytes(context.Background()); err != nil || n != 7 {
+		t.Fatalf("retry = %d, %v", n, err)
 	}
 }

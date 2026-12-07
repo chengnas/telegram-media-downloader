@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -147,8 +149,10 @@ func TestDiskRotatorDeletesOldestUnprotectedUntilUnderCap(t *testing.T) {
 	rotationRow(t, a, 2, 99, "rescued.bin")
 	rotationRow(t, a, 3, 98, "inflight.bin")
 	rotationRow(t, a, 4, 97, "shared.bin") // shares its file with row 9
-	rotationRow(t, a, 5, 96, outside)      // a path outside the downloads root
-	rotationRow(t, a, 6, 95, "../escape.bin")
+	rescueFile(t, a, "five.bin")
+	rescueFile(t, a, "six.bin")
+	rotationRow(t, a, 5, 96, "five.bin")
+	rotationRow(t, a, 6, 95, "six.bin")
 	rotationRow(t, a, 7, 94, "oldest.bin")
 	rotationRow(t, a, 8, 93, "old.bin")
 	rotationRow(t, a, 9, 2, "shared.bin")
@@ -230,19 +234,18 @@ func TestDiskRotatorSharedPathDeductsCountedSize(t *testing.T) {
 	if total, err := a.catalogBytes(ctx); err != nil || total != 104 {
 		t.Fatalf("catalogBytes=%d err=%v", total, err)
 	}
-	// Deleting rows 1+2 frees the shared file (100 bytes), leaving 4 under
-	// the 50-byte cap, so row 3 must survive. Deducting the last deleted
-	// row's own size (0) instead left the total at 104 and deleted row 3 too.
+	// Deleting row 1 changes the catalog maximum to zero, leaving 4 bytes
+	// under the cap. The remaining shared reference and file must survive.
 	setDiskRotation(t, a, true, "50B", nil)
 	res, _, err := a.sweepDiskRotator(ctx)
-	if err != nil || res != (diskRotatorResult{Before: 104, Deleted: 2, After: 4, CapBytes: 50}) {
+	if err != nil || res != (diskRotatorResult{Before: 104, Deleted: 1, After: 8, CapBytes: 50}) {
 		t.Fatalf("sweep %+v %v", res, err)
 	}
 	if rowCount(t, a, "id=3") != 1 || !exists(filepath.Join(a.downloadsDir, "other.bin")) {
 		t.Fatal("row 3 / other.bin deleted although the sweep was already under the cap")
 	}
-	if exists(filepath.Join(a.downloadsDir, "shared.bin")) {
-		t.Fatal("shared.bin outlived its last row")
+	if rowCount(t, a, "id=2") != 1 || !exists(filepath.Join(a.downloadsDir, "shared.bin")) {
+		t.Fatal("remaining shared reference or file was deleted")
 	}
 }
 
@@ -424,14 +427,241 @@ func TestDiskRotatorDropsCrossDiskRowsWithoutTouchingTheirFiles(t *testing.T) {
 	rotationRow(t, a, 1, 10, outside)
 	rotationRow(t, a, 2, 1, "newest.bin")
 	rescueFile(t, a, "newest.bin")
-	// Both rows are 4 bytes; a 4-byte cap drops only the oldest (cross-disk)
-	// row and leaves the local one under the cap.
+	// An absolute catalog path is ambiguous, so rotation must pause.
 	setDiskRotation(t, a, true, "4B", nil)
 	res, _, err := a.sweepDiskRotator(context.Background())
-	if err != nil || res.Deleted != 1 || rowCount(t, a, "id=1") != 0 || rowCount(t, a, "id=2") != 1 {
+	if err == nil || res.Deleted != 0 || rowCount(t, a, "id=1") != 1 || rowCount(t, a, "id=2") != 1 {
 		t.Fatalf("cross-disk sweep %+v %v", res, err)
 	}
 	if !exists(outside) {
 		t.Fatal("rotation deleted a file on the other disk; only its catalog row may go")
+	}
+}
+
+func TestDiskRotatorSharedMaxAcrossAndWithinBatches(t *testing.T) {
+	for _, batch := range []int{1, 10} {
+		t.Run(fmt.Sprintf("batch_%d", batch), func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			shared := rescueFile(t, a, "shared.bin")
+			other := rescueFile(t, a, "other.bin")
+			for id := 1; id <= 3; id++ {
+				rotationRow(t, a, id, 10-id, "shared.bin")
+			}
+			rotationRow(t, a, 4, 1, "other.bin")
+			if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 60 WHEN 3 THEN 0 ELSE 4 END`); err != nil {
+				t.Fatal(err)
+			}
+			setDiskRotation(t, a, true, "10B", map[string]any{"sweepBatch": float64(batch)})
+			res, active, err := a.sweepDiskRotator(context.Background())
+			if err != nil || !active || res != (diskRotatorResult{Before: 104, Deleted: 2, After: 8, CapBytes: 10}) {
+				t.Fatalf("sweep %+v active=%v err=%v", res, active, err)
+			}
+			if rowCount(t, a, "id IN (1,2)") != 0 || rowCount(t, a, "id IN (3,4)") != 2 || !exists(shared) || !exists(other) {
+				t.Fatal("wrong rows or files survived")
+			}
+		})
+	}
+}
+
+func TestDiskRotatorSharedMaxWithProtectedReferences(t *testing.T) {
+	for _, tc := range []struct {
+		protection string
+		batch      int
+	}{{"pinned=1", 1}, {"pinned=1", 10}, {"rescued_at=1", 1}, {"rescued_at=1", 10}} {
+		t.Run(fmt.Sprintf("%s_batch_%d", tc.protection, tc.batch), func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			shared := rescueFile(t, a, "shared.bin")
+			other := rescueFile(t, a, "other.bin")
+			rotationRow(t, a, 1, 10, "shared.bin")
+			rotationRow(t, a, 2, 9, "shared.bin")
+			rotationRow(t, a, 3, 8, "other.bin")
+			if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 60 ELSE 4 END`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Writer.Exec(`UPDATE downloads SET ` + tc.protection + ` WHERE id=2`); err != nil {
+				t.Fatal(err)
+			}
+			setDiskRotation(t, a, true, "64B", map[string]any{"sweepBatch": float64(tc.batch)})
+			res, _, err := a.sweepDiskRotator(context.Background())
+			if err != nil || res != (diskRotatorResult{Before: 104, Deleted: 1, After: 64, CapBytes: 64}) {
+				t.Fatalf("sweep %+v err=%v", res, err)
+			}
+			if rowCount(t, a, "id IN (2,3)") != 2 || !exists(shared) || !exists(other) {
+				t.Fatal("protected reference or unrelated file removed")
+			}
+		})
+	}
+}
+
+func TestDiskRotatorRealSharedFileAcrossBatches(t *testing.T) {
+	for _, batch := range []int{1, 10} {
+		t.Run(fmt.Sprint(batch), func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			shared := rescueFile(t, a, "shared.bin")
+			if err := os.WriteFile(shared, make([]byte, 100), 0600); err != nil {
+				t.Fatal(err)
+			}
+			other := rescueFile(t, a, "other.bin")
+			rotationRow(t, a, 1, 10, "shared.bin")
+			rotationRow(t, a, 2, 9, "shared.bin")
+			rotationRow(t, a, 3, 8, "other.bin")
+			if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 0 ELSE 4 END`); err != nil {
+				t.Fatal(err)
+			}
+			setDiskRotation(t, a, true, "50B", map[string]any{"sweepBatch": float64(batch)})
+			res, _, err := a.sweepDiskRotator(context.Background())
+			if err != nil || res.Deleted != 2 || exists(shared) || !exists(other) || rowCount(t, a, "id=3") != 1 {
+				t.Fatalf("sweep=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestDiskRotatorSharedFileAcrossSweeps(t *testing.T) {
+	for _, scenario := range []string{"delete", "shrink", "missing", "pinned", "rescued", "inflight"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			ctx := context.Background()
+			shared := rescueFile(t, a, "shared.bin")
+			if err := os.WriteFile(shared, make([]byte, 100), 0600); err != nil {
+				t.Fatal(err)
+			}
+			other := rescueFile(t, a, "other.bin")
+			rotationRow(t, a, 1, 10, "shared.bin")
+			rotationRow(t, a, 2, 9, "shared.bin")
+			rotationRow(t, a, 3, 8, "other.bin")
+			if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 0 ELSE 4 END`); err != nil {
+				t.Fatal(err)
+			}
+			setDiskRotation(t, a, true, "50B", map[string]any{"maxDeletesPerSweep": float64(1)})
+			first, _, err := a.sweepDiskRotator(ctx)
+			if err != nil || first.Deleted != 1 || first.After != 104 || !exists(shared) {
+				t.Fatalf("first sweep=%+v err=%v", first, err)
+			}
+			switch scenario {
+			case "shrink":
+				err = os.WriteFile(shared, make([]byte, 4), 0600)
+			case "missing":
+				err = os.Remove(shared)
+			case "pinned":
+				_, err = a.db.Writer.Exec(`UPDATE downloads SET pinned=1 WHERE id=2`)
+			case "rescued":
+				_, err = a.db.Writer.Exec(`UPDATE downloads SET rescued_at=1 WHERE id=2`)
+			case "inflight":
+				_, err = a.db.Writer.Exec(`INSERT INTO tgdl_ingest_files(path,item,generation) VALUES('shared.bin','{}',1)`)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, _, err := a.sweepDiskRotator(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "delete":
+				if second.Before != 104 || second.Deleted != 1 || second.After != 4 || exists(shared) || !exists(other) || rowCount(t, a, "id=3") != 1 {
+					t.Fatalf("second sweep=%+v", second)
+				}
+			case "shrink", "missing":
+				if second.Deleted != 0 || rowCount(t, a, "id IN (2,3)") != 2 || !exists(other) {
+					t.Fatalf("second sweep=%+v", second)
+				}
+			default:
+				if rowCount(t, a, "id=2") != 1 || !exists(shared) {
+					t.Fatalf("protected reference removed: %+v", second)
+				}
+			}
+		})
+	}
+}
+
+func TestDiskRotatorMissingSharedFileDoesNotInflateTotal(t *testing.T) {
+	a, _ := socketTestApp(t)
+	other := rescueFile(t, a, "other.bin")
+	rotationRow(t, a, 1, 10, "missing.bin")
+	rotationRow(t, a, 2, 9, "missing.bin")
+	rotationRow(t, a, 3, 8, "other.bin")
+	if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 0 ELSE 4 END`); err != nil {
+		t.Fatal(err)
+	}
+	setDiskRotation(t, a, true, "50B", map[string]any{"sweepBatch": float64(1)})
+	res, _, err := a.sweepDiskRotator(context.Background())
+	if err != nil || res.Deleted != 1 || !exists(other) || rowCount(t, a, "id IN (2,3)") != 2 {
+		t.Fatalf("sweep=%+v err=%v", res, err)
+	}
+}
+
+func TestRotateBatchDiscardsChangedCarry(t *testing.T) {
+	a, _ := socketTestApp(t)
+	shared := rescueFile(t, a, "shared.bin")
+	if err := os.WriteFile(shared, make([]byte, 100), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other := rescueFile(t, a, "other.bin")
+	rotationRow(t, a, 1, 10, "shared.bin")
+	rotationRow(t, a, 2, 9, "shared.bin")
+	rotationRow(t, a, 3, 8, "other.bin")
+	if _, err := a.db.Writer.Exec(`UPDATE downloads SET file_size=CASE id WHEN 1 THEN 100 WHEN 2 THEN 0 ELSE 4 END`); err != nil {
+		t.Fatal(err)
+	}
+	carry := map[string]carriedPath{}
+	total := int64(104)
+	rows, err := a.rotateBatchWithCarry(context.Background(), &total, 50, 1, carry)
+	if err != nil || len(rows) != 1 || total != 104 {
+		t.Fatalf("first batch: rows=%v total=%d err=%v", rows, total, err)
+	}
+	if _, err := a.db.Writer.Exec(`DELETE FROM downloads WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = a.rotateBatchWithCarry(context.Background(), &total, 50, 1, carry)
+	if err != nil || len(rows) != 0 || total != 4 || !exists(other) {
+		t.Fatalf("second batch: rows=%v total=%d err=%v", rows, total, err)
+	}
+}
+
+func TestRotationPausesForUnsafePaths(t *testing.T) {
+	for _, kind := range []string{"alias", "symlink", "hardlink", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			a, _ := socketTestApp(t)
+			file := rescueFile(t, a, "file.bin")
+			path := "file.bin"
+			switch kind {
+			case "alias":
+				path = "./file.bin"
+			case "symlink":
+				path = "link.bin"
+				if err := os.Symlink("file.bin", filepath.Join(a.downloadsDir, path)); err != nil {
+					t.Skip(err)
+				}
+			case "hardlink":
+				if err := os.Link(file, filepath.Join(a.downloadsDir, "link.bin")); err != nil {
+					t.Skip(err)
+				}
+			case "fifo":
+				path = "fifo"
+				if err := exec.Command("mkfifo", filepath.Join(a.downloadsDir, path)).Run(); err != nil {
+					t.Skip(err)
+				}
+			}
+			rotationRow(t, a, 1, 1, path)
+			setDiskRotation(t, a, true, "1B", nil)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			res, _, err := a.sweepDiskRotator(ctx)
+			if err == nil || res.Deleted != 0 || rowCount(t, a, "id=1") != 1 || !exists(file) {
+				t.Fatalf("unsafe rotation: result=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestRotateBatchRefreshesTotalInTransaction(t *testing.T) {
+	a, _ := socketTestApp(t)
+	rotationRow(t, a, 1, 10, "one.bin")
+	rotationRow(t, a, 2, 9, "two.bin")
+	total := int64(1000) // Deliberately stale caller snapshot.
+	rows, err := a.rotateBatch(context.Background(), &total, 4, 10)
+	if err != nil || len(rows) != 1 || total != 4 || rowCount(t, a, "id=2") != 1 {
+		t.Fatalf("rows=%v total=%d err=%v", rows, total, err)
 	}
 }

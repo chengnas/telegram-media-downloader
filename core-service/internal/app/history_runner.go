@@ -388,6 +388,12 @@ func (a *App) checkpointHistory(ctx context.Context, id string, session *engine.
 		return err
 	}
 	defer tx.Rollback()
+	// Reserve the SQLite write lock before queue operations read a snapshot.
+	// The empty update changes no rows but makes competing writers wait here,
+	// where busy_timeout can apply, instead of failing a snapshot upgrade.
+	if _, err = tx.ExecContext(ctx, `UPDATE tgdl_history_jobs SET state=state WHERE 0`); err != nil {
+		return err
+	}
 	var workID int64
 	var queuedForward bool
 	if allowed {

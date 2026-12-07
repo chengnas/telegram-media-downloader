@@ -17,9 +17,9 @@ let requestId = 0;
 // literal. Falls back when served outside tgdl-server (no rewrite).
 const CACHE_BUSTER = (() => {
     try {
-        return new URL(import.meta.url).searchParams.get('v') || 'backup-zh2';
+        return new URL(import.meta.url).searchParams.get('v') || 'space-estimate1';
     } catch {
-        return 'backup-zh2';
+        return 'space-estimate1';
     }
 })();
 // Per-language merged dictionaries — a language switch re-renders from

@@ -402,6 +402,63 @@ func TestHistoryModesUseCatalogBoundsAndRegisterUnknownGroupsDisabled(t *testing
 	}
 }
 
+func TestHistoryCheckpointWaitsForConcurrentWriter(t *testing.T) {
+	var transfers atomic.Int64
+	pageEntered := make(chan struct{})
+	releasePage := make(chan struct{})
+	page := func(ctx context.Context, _ telegram.HistoryRequest) (telegram.HistoryPage, error) {
+		close(pageEntered)
+		select {
+		case <-releasePage:
+		case <-ctx.Done():
+			return telegram.HistoryPage{}, ctx.Err()
+		}
+		p := historyMessages(10)
+		p.Done = true
+		return p, nil
+	}
+	a, err := newConfiguredTestApp(context.Background(), Config{DataDir: t.TempDir(), AccountFactory: historyFactory(t, page, nil, &transfers)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	configureDisabledHistory(t, a)
+	res := historyHTTP(t, a, "POST", "/api/history", `{"groupId":"-1000000000042","mode":"rescan"}`)
+	id := res["jobId"].(string)
+	select {
+	case <-pageEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("history page did not start")
+	}
+
+	// Use the separate reader pool as another SQLite connection and hold its
+	// write transaction while the history checkpoint begins.
+	tx, err := a.db.Reader.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE kv SET updated_at=updated_at WHERE key='config'`); err != nil {
+		t.Fatal(err)
+	}
+	close(releasePage)
+	// Give the checkpoint time to reach the held lock before committing the
+	// competing writer. Its subsequent queue and checkpoint must both commit.
+	time.Sleep(150 * time.Millisecond)
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	j := historyFinished(t, a, id)
+	if j.State != "done" || j.Processed != 1 || j.Downloaded != 1 || j.cursor != 10 {
+		t.Fatalf("checkpoint after competing writer: %+v cursor=%d", j, j.cursor)
+	}
+	waitHistoryDownloads(t, a, 1)
+	var count int
+	if err = a.db.Reader.QueryRow(`SELECT count(*) FROM tgdl_work WHERE message_id=10`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("queued work count=%d: %v", count, err)
+	}
+}
+
 func TestHistoryCheckpointFailureRollsBackQueuedMessage(t *testing.T) {
 	var transfers atomic.Int64
 	page := func(context.Context, telegram.HistoryRequest) (telegram.HistoryPage, error) {

@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,6 +354,221 @@ func TestLibraryKeepsVerifiedHashForLegacyUnhashedOwners(t *testing.T) {
 	}
 }
 
+// Simulate a filesystem whose change token remains identical after a write.
+// Matching every cached metadata field must still not authorize reuse.
+func TestLibraryRejectsChangedFileWithMatchingCachedFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	library, db := openTestLibrary(t, dir)
+	item := Item{GroupID: "1", MessageID: 1, Name: "x.bin", Type: "document", Identity: telegram.MediaIdentity{Kind: "document", ID: "123", Size: 4}}
+	original, err := library.Ingest(context.Background(), item, fakeClient{data: []byte("good")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.MessageID = 2
+	if reused, err := library.Ingest(context.Background(), item, nil); err != nil || !reused.Reused {
+		t.Fatalf("unchanged file: reused=%+v err=%v", reused, err)
+	}
+	path := filepath.Join(dir, "downloads", original.Path)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("evil"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	f, current, err := library.open(original.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := fileFingerprint(f, current)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fingerprint == "" {
+		t.Skip("platform does not support a fingerprint cache")
+	}
+	if _, err := db.Writer.Exec(`UPDATE tgdl_verified_media SET size=?,mtime_ns=?,fingerprint=? WHERE path=?`, current.Size(), current.ModTime().UnixNano(), fingerprint, original.Path); err != nil {
+		t.Fatal(err)
+	}
+	item.MessageID = 3
+	if record, err := library.Ingest(context.Background(), item, nil); err == nil {
+		t.Fatalf("accepted changed file with matching cache metadata: %+v", record)
+	}
+	var count int
+	if err := db.Reader.QueryRow(`SELECT count(*) FROM downloads WHERE message_id=3`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected registered rows=%d err=%v", count, err)
+	}
+}
+
+// slowHashContext pauses the content reader, simulating a stalled disk while
+// allowing database context checks to proceed normally.
+type slowHashContext struct {
+	context.Context
+	once            sync.Once
+	started, resume chan struct{}
+}
+
+func (c *slowHashContext) Err() error {
+	var pcs [16]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, "contextReader).Read") {
+			c.once.Do(func() { close(c.started); <-c.resume })
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestLibrarySlowRegistrationHashDoesNotBlockWriter(t *testing.T) {
+	library, db := openTestLibrary(t, t.TempDir())
+	item := Item{GroupID: "1", MessageID: 1, Name: "x.bin", Type: "document", Identity: telegram.MediaIdentity{Kind: "document", ID: "123", Size: 4}}
+	record, err := library.Ingest(context.Background(), item, fakeClient{data: []byte("good")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reader.QueryRow(`SELECT generation FROM tgdl_message_generations WHERE group_id=? AND message_id=?`, item.GroupID, item.MessageID).Scan(&item.generation); err != nil {
+		t.Fatal(err)
+	}
+	f, info, err := library.open(record.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := fileFingerprint(f, info)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &slowHashContext{Context: context.Background(), started: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := library.register(ctx, item, candidate{path: record.Path, sha256: record.SHA256, info: info, fingerprint: fingerprint}, true)
+		done <- err
+	}()
+	var release sync.Once
+	defer release.Do(func() { close(ctx.resume) })
+	select {
+	case <-ctx.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hash did not start")
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := db.Writer.ExecContext(writeCtx, `UPDATE downloads SET group_name='concurrent' WHERE id=?`, record.ID); err != nil {
+		t.Fatalf("writer blocked while hashing: %v", err)
+	}
+	release.Do(func() { close(ctx.resume) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration did not finish")
+	}
+}
+
+// pauseReuseHash stops at the cancellation check in reuse's file read loop.
+type pauseReuseHash struct {
+	context.Context
+	once            sync.Once
+	started, resume chan struct{}
+}
+
+func (c *pauseReuseHash) Err() error {
+	var pcs [2]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	frame, _ := frames.Next()
+	if strings.HasSuffix(frame.Function, "(*Library).reuse") {
+		c.once.Do(func() { close(c.started); <-c.resume })
+	}
+	return c.Context.Err()
+}
+
+func TestLibraryReuseReleasesReadSnapshotDuringHash(t *testing.T) {
+	library, db := openTestLibrary(t, t.TempDir())
+	db.Reader.SetMaxOpenConns(1)
+	item := Item{GroupID: "1", MessageID: 1, Identity: telegram.MediaIdentity{Kind: "document", ID: "123", Size: 4}}
+	record, err := library.Ingest(context.Background(), item, fakeClient{data: []byte("good")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reader.QueryRow(`SELECT generation FROM tgdl_message_generations WHERE group_id=? AND message_id=?`, item.GroupID, item.MessageID).Scan(&item.generation); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &pauseReuseHash{Context: context.Background(), started: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, found, err := library.reuse(ctx, item, `d.telegram_media_id=?`, item.Identity.ID)
+		if err == nil && !found {
+			err = errors.New("candidate not reused")
+		}
+		done <- err
+	}()
+	var release sync.Once
+	defer release.Do(func() { close(ctx.resume) })
+	select {
+	case <-ctx.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reuse hash did not start")
+	}
+	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var count int
+	if err := db.Reader.QueryRowContext(readCtx, `SELECT count(*) FROM downloads`).Scan(&count); err != nil {
+		t.Fatalf("reader held during hash: %v", err)
+	}
+	if _, err := db.Writer.ExecContext(readCtx, `UPDATE downloads SET group_name='concurrent' WHERE id=?`, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	var busy, logFrames, checkpointed int
+	if err := db.Writer.QueryRowContext(readCtx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		t.Fatal(err)
+	}
+	if busy != 0 || logFrames != checkpointed {
+		t.Fatalf("snapshot held WAL: busy=%d log=%d checkpointed=%d", busy, logFrames, checkpointed)
+	}
+	release.Do(func() { close(ctx.resume) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reuse did not finish")
+	}
+}
+
+func TestLibraryReuseFindsCandidateBeyondFirstBatch(t *testing.T) {
+	library, db := openTestLibrary(t, t.TempDir())
+	item := Item{GroupID: "1", MessageID: 1, Identity: telegram.MediaIdentity{Kind: "document", ID: "123", Size: 4}}
+	record, err := library.Ingest(context.Background(), item, fakeClient{data: []byte("good")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing paths sort before the real path and force a second batch.
+	for i := 0; i < 65; i++ {
+		path := filepath.Join(library.root, fmt.Sprintf("!missing-%03d", i))
+		if _, err := db.Writer.Exec(`INSERT INTO downloads(group_id,message_id,file_path,telegram_media_kind,telegram_media_id,telegram_media_size) VALUES(?,?,?,?,?,?)`, "stale", i, path, item.Identity.Kind, item.Identity.ID, item.Identity.Size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item.MessageID = 2
+	got, err := library.Ingest(context.Background(), item, nil)
+	if err != nil || !got.Reused || got.Path != record.Path {
+		t.Fatalf("later candidate: %+v, %v", got, err)
+	}
+}
+
 func TestLibraryReuseWorksWithOneReadConnection(t *testing.T) {
 	library, db := openTestLibrary(t, t.TempDir())
 	db.Reader.SetMaxOpenConns(1)
@@ -474,6 +691,9 @@ func TestLibraryRecoveryRejectsMutationWhileWaitingForWriter(t *testing.T) {
 	if db.Writer.Stats().WaitCount == waitCount {
 		t.Fatal("recovery did not wait for writer")
 	}
+	// Allow the filesystem clock to advance so this exercises a detectable
+	// change during the lock wait; matching timestamps do not prove integrity.
+	time.Sleep(10 * time.Millisecond)
 	if err = os.WriteFile(full, []byte("evil"), 0600); err != nil {
 		t.Fatal(err)
 	}

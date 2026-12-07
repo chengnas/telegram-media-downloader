@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,7 +32,8 @@ const (
 	updateTriggerTimeout = 15 * time.Second
 )
 
-var updateSnapshotName = regexp.MustCompile(`^db-pre-update-(\d{8}-\d{6})\.sqlite$`)
+var updateSnapshotName = regexp.MustCompile(`^db-pre-update-(\d{8}-\d{6})(?:-(?:\d{9}-)?[0-9a-f]+)?\.sqlite$`)
+var updateOrderedSnapshotName = regexp.MustCompile(`^db-pre-update-(\d{8}-\d{6})-(\d{9})-[0-9a-f]+\.sqlite$`)
 
 type updateError struct {
 	code, msg string
@@ -155,7 +157,12 @@ func (a *App) handleUpdateHistory(w http.ResponseWriter, r *http.Request) {
 			"started_at": started, "finished_at": updateNullInt(finished), "status": status, "error_code": updateNullString(code), "error_msg": updateNullString(msg),
 			"backup_path": updateNullString(path), "backup_bytes": updateNullInt(bytes)})
 	}
-	writeJSON(w, 200, map[string]any{"history": history})
+	protection, err := updateSnapshotStatus(filepath.Join(a.dataDir, "backups"))
+	if err != nil {
+		writeJSONError(w, 500, "Failed to read update backup protection: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"history": history, "backupProtection": protection})
 }
 
 func updateNullString(v sql.NullString) any {
@@ -256,6 +263,11 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 		}
 		return fail(&updateError{code: "AUTO_UPDATE_UNAVAILABLE", msg: why})
 	}
+	unlock, err := lockUpdateSnapshots(ctx, filepath.Join(a.dataDir, "backups"))
+	if err != nil {
+		return fail(&updateError{code: "BACKUP_FAILED", msg: "Pre-update DB snapshot failed: " + err.Error()})
+	}
+	defer unlock()
 	endpoint, token, _ := a.watchtowerEndpoint()
 	if err := pingWatchtower(ctx, endpoint, token); err != nil {
 		return fail(err)
@@ -263,19 +275,19 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 	if err := quickCheck(ctx, a.db.Writer); err != nil {
 		return fail(&updateError{code: "DB_CORRUPT", msg: "Live DB integrity check failed — " + err.Error() + ". Refusing to snapshot a corrupt DB; run \"Maintenance → DB integrity\" and recover before retrying."})
 	}
-	backup, err := a.snapshotForUpdate(ctx)
+	// Existing backups may already be needed for a rollback, including after an
+	// older process crashed. Protect them before any snapshot can be pruned.
+	if err := protectUpdateSnapshots(filepath.Join(a.dataDir, "backups")); err != nil {
+		return fail(&updateError{code: "BACKUP_FAILED", msg: "Could not protect update snapshots: " + err.Error()})
+	}
+	a.logf("WARNING: %s", updateSnapshotProtectionMessage(filepath.Join(a.dataDir, "backups")))
+	backup, err := a.snapshotForUpdateLocked(ctx)
 	if err != nil {
+		var ue *updateError
+		if errors.As(err, &ue) {
+			return fail(err)
+		}
 		return fail(&updateError{code: "BACKUP_FAILED", msg: "Pre-update DB snapshot failed: " + err.Error()})
-	}
-	if err := verifyUpdateSnapshot(ctx, backup["path"].(string)); err != nil {
-		_ = os.Remove(backup["path"].(string))
-		return fail(&updateError{code: "BACKUP_VERIFY_FAILED", msg: "Pre-update snapshot verification failed: " + err.Error() + ". The bad snapshot has been deleted; please retry once you've inspected disk health."})
-	}
-	// Prune only once the new snapshot is verified: pruning inside
-	// snapshotForUpdate deleted old snapshots before the replacement was
-	// proven good, so a failed verification left fewer backups than before.
-	if err := pruneUpdateSnapshots(filepath.Join(a.dataDir, "backups")); err != nil {
-		a.logf("update snapshot prune failed: %v", err)
 	}
 	// Record and announce before watchtower stops this container.
 	if _, err := a.db.Writer.ExecContext(ctx, `INSERT INTO update_history(from_version,started_at,status,backup_path,backup_bytes) VALUES(?,?,'triggered',?,?)`,
@@ -284,6 +296,10 @@ func (a *App) runAutoUpdate(ctx context.Context) (map[string]any, error) {
 	}
 	a.hub.Broadcast(ws.Event{Type: "update_started", Flat: true, Payload: map[string]any{"backup": backup}})
 	if err := triggerWatchtower(ctx, endpoint, token); err != nil {
+		if errors.Is(err, errUpdateTriggerUnknown) {
+			a.logf("WARNING: Watchtower trigger outcome is unknown; update may still be running: %v", err)
+			return map[string]any{"backup": backup, "triggerOutcome": "unknown"}, nil
+		}
 		if _, err := a.db.Writer.ExecContext(context.WithoutCancel(ctx), `UPDATE update_history SET status='failed', finished_at=?, error_code='TRIGGER_FAILED', error_msg=?
 			WHERE id=(SELECT max(id) FROM update_history WHERE status='triggered')`, time.Now().UnixMilli(), "Watchtower trigger failed: "+err.Error()); err != nil {
 			a.logf("update history trigger failure record failed: %v", err)
@@ -320,6 +336,8 @@ func pingWatchtower(ctx context.Context, endpoint, token string) error {
 	return nil
 }
 
+var errUpdateTriggerUnknown = errors.New("Watchtower trigger outcome unknown")
+
 func triggerWatchtower(ctx context.Context, endpoint, token string) error {
 	ctx, cancel := context.WithTimeout(ctx, updateTriggerTimeout)
 	defer cancel()
@@ -330,11 +348,8 @@ func triggerWatchtower(ctx context.Context, endpoint, token string) error {
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		// Still pulling after the timeout: watchtower accepted the request.
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
+		// The request outcome is unknown; the durable protection must remain.
+		return fmt.Errorf("%w: %v", errUpdateTriggerUnknown, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
@@ -368,47 +383,282 @@ func quickCheck(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// lockUpdateSnapshots holds a cross-process lock until the update trigger ends.
+func lockUpdateSnapshots(ctx context.Context, dir string) (func(), error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	lockURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(dir, ".update-snapshot-lock.sqlite"))}).String()
+	lockDB, err := sql.Open("sqlite", lockURL+"?_pragma=busy_timeout%2860000%29")
+	if err != nil {
+		return nil, err
+	}
+	conn, err := lockDB.Conn(ctx)
+	if err != nil {
+		lockDB.Close()
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		conn.Close()
+		lockDB.Close()
+		return nil, fmt.Errorf("lock snapshot directory: %w", err)
+	}
+	return func() {
+		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = conn.Close()
+		_ = lockDB.Close()
+	}, nil
+}
+
 func (a *App) snapshotForUpdate(ctx context.Context) (map[string]any, error) {
+	unlock, err := lockUpdateSnapshots(ctx, filepath.Join(a.dataDir, "backups"))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return a.snapshotForUpdateLocked(ctx)
+}
+
+// snapshotForUpdateLocked verifies a private snapshot before publishing it.
+// The caller must hold the backup directory lock.
+func (a *App) snapshotForUpdateLocked(ctx context.Context) (backup map[string]any, resultErr error) {
 	dir := filepath.Join(a.dataDir, "backups")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	dst := filepath.Join(dir, "db-pre-update-"+time.Now().UTC().Format("20060102-150405")+".sqlite")
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(envInt("UPDATE_SNAPSHOT_TIMEOUT_MS", 15*60*1000))*time.Millisecond)
-	defer cancel()
-	// VACUUM INTO writes a consistent copy of the live WAL database. A 2 GB
-	// library takes about a minute on a NAS, so allow 15 minutes by default.
-	if _, err := a.db.Writer.ExecContext(ctx, `VACUUM INTO ?`, dst); err != nil {
-		_ = os.Remove(dst)
-		return nil, err
+	status, err := updateSnapshotStatus(dir)
+	if err != nil {
+		return nil, fmt.Errorf("check update backup capacity: %w", err)
 	}
-	info, err := os.Stat(dst)
+	if status.Protected {
+		var pages, pageSize int64
+		if err := a.db.Writer.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pages); err != nil {
+			return nil, err
+		}
+		if err := a.db.Writer.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+			return nil, err
+		}
+		if pageSize <= 0 || status.Count >= updateProtectedSnapshotLimit || pages > (updateProtectedBytesLimit-status.Bytes)/pageSize {
+			return nil, &updateError{code: "BACKUP_CAPACITY", msg: "Protected update backups have reached their capacity limit. " + updateSnapshotProtectionMessage(dir)}
+		}
+		free, err := updateBackupFreeBytes(dir)
+		if err != nil {
+			return nil, fmt.Errorf("check update backup free space: %w", err)
+		}
+		if free < updateBackupFreeReserve || pages > (free-updateBackupFreeReserve)/pageSize {
+			return nil, &updateError{code: "BACKUP_CAPACITY", msg: "Not enough free disk space for the snapshot while retaining a 512 MiB reserve. Free disk space and retry. " + updateSnapshotProtectionMessage(dir)}
+		}
+	}
+	tmp, err := os.MkdirTemp(dir, ".update-snapshot-")
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"path": dst, "sizeBytes": info.Size()}, nil
+	defer func() {
+		if err := os.RemoveAll(tmp); err != nil {
+			cleanupErr := fmt.Errorf("remove temporary snapshot %s: %w", tmp, err)
+			if resultErr != nil {
+				var ue *updateError
+				if errors.As(resultErr, &ue) {
+					resultErr = &updateError{code: ue.code, msg: ue.msg + "; " + cleanupErr.Error()}
+				} else {
+					resultErr = errors.Join(resultErr, cleanupErr)
+				}
+			} else {
+				a.logf("update snapshot cleanup failed: %v", cleanupErr)
+			}
+		}
+	}()
+	path := filepath.Join(tmp, "snapshot.sqlite")
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(envInt("UPDATE_SNAPSHOT_TIMEOUT_MS", 15*60*1000))*time.Millisecond)
+	defer cancel()
+	if _, err := a.db.Writer.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+		return nil, err
+	}
+	if err := verifyUpdateSnapshot(ctx, path); err != nil {
+		return nil, &updateError{code: "BACKUP_VERIFY_FAILED", msg: "Pre-update snapshot verification failed: " + err.Error()}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if status.Protected && info.Size() > updateProtectedBytesLimit-status.Bytes {
+		return nil, &updateError{code: "BACKUP_CAPACITY", msg: "Protected update backups have reached their capacity limit. " + updateSnapshotProtectionMessage(dir)}
+	}
+
+	// Advance beyond previously published timestamps even if the clock moves back.
+	stamp := time.Now().UTC()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		match := updateOrderedSnapshotName.FindStringSubmatch(entry.Name())
+		if match == nil {
+			continue
+		}
+		previous, err := time.Parse("20060102-150405.000000000", match[1]+"."+match[2])
+		if err == nil && !previous.Before(stamp) {
+			stamp = previous.Add(time.Nanosecond)
+		}
+	}
+	// Link is atomic and refuses to replace an existing file.
+	for {
+		random := make([]byte, 16)
+		if _, err := rand.Read(random); err != nil {
+			return nil, err
+		}
+		dst := filepath.Join(dir, fmt.Sprintf("db-pre-update-%s-%09d-%s.sqlite", stamp.Format("20060102-150405"), stamp.Nanosecond(), hex.EncodeToString(random)))
+		if err := os.Link(path, dst); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return nil, fmt.Errorf("publish snapshot: %w", err)
+		}
+		backup = map[string]any{"path": dst, "sizeBytes": info.Size()}
+		if err := pruneUpdateSnapshots(dir, dst); err != nil {
+			a.logf("update snapshot prune failed: %v", err)
+		}
+		return backup, nil
+	}
 }
 
-// pruneUpdateSnapshots keeps the newest UPDATE_BACKUP_KEEP pre-update
-// snapshots (default 5) and removes the rest. It runs only after the new
-// snapshot has been verified, so a failed verification never costs an old
-// backup: the bad new snapshot is deleted and the previous ones are intact.
-func pruneUpdateSnapshots(dir string) error {
+// updateSnapshotProtection disables pruning until an operator has confirmed all
+// Watchtower updates have stopped and removes this file from data/backups.
+// Neither a timeout, an HTTP response, a restart, nor a stalled history entry
+// proves that an asynchronous update has finished. The marker deliberately
+// survives all of them. Capacity limits bound further protected snapshots.
+const updateSnapshotProtection = ".update-snapshots-protected"
+const updateProtectedSnapshotLimit = 50
+const updateProtectedBytesLimit int64 = 10 * 1024 * 1024 * 1024
+const updateBackupFreeReserve int64 = 512 * 1024 * 1024
+
+type updateBackupProtectionStatus struct {
+	Protected  bool   `json:"protected"`
+	Count      int    `json:"count"`
+	Bytes      int64  `json:"bytes"`
+	CountLimit int    `json:"countLimit"`
+	BytesLimit int64  `json:"bytesLimit"`
+	MarkerPath string `json:"markerPath"`
+	Recovery   string `json:"recovery"`
+}
+
+func updateSnapshotStatus(dir string) (updateBackupProtectionStatus, error) {
+	s := updateBackupProtectionStatus{CountLimit: updateProtectedSnapshotLimit, BytesLimit: updateProtectedBytesLimit, MarkerPath: filepath.Join(dir, updateSnapshotProtection), Recovery: updateSnapshotProtectionMessage(dir)}
+	if _, err := os.Lstat(s.MarkerPath); err == nil {
+		s.Protected = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return s, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	for _, entry := range entries {
+		if !updateSnapshotName.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return s, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		s.Count++
+		if info.Size() > math.MaxInt64-s.Bytes {
+			s.Bytes = math.MaxInt64
+		} else {
+			s.Bytes += info.Size()
+		}
+	}
+	return s, nil
+}
+
+func updateSnapshotProtectionMessage(dir string) string {
+	return fmt.Sprintf("Update state may be unknown; automatic snapshot pruning is skipped to preserve rollback files. Updates can continue until the protected backup capacity limit is reached. To resume retention, stop all dashboard instances and Watchtower, confirm no update is running and no retained snapshot is needed for rollback, then remove %q and restart the services.", filepath.Join(dir, updateSnapshotProtection))
+}
+
+// The caller holds the snapshot directory lock. Sync both the marker and its
+// directory before triggering Watchtower so a crash cannot silently lose it.
+func protectUpdateSnapshots(dir string) error {
+	f, err := os.OpenFile(filepath.Join(dir, updateSnapshotProtection), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// pruneUpdateSnapshots retains the newest backups and any explicitly protected
+// snapshot, even if its timestamp sorts behind existing files.
+func pruneUpdateSnapshots(dir string, protected ...string) error {
+	return pruneUpdateSnapshotsWithRemove(dir, os.Remove, protected...)
+}
+
+func pruneUpdateSnapshotsWithRemove(dir string, remove func(string) error, protected ...string) error {
+	if _, err := os.Lstat(filepath.Join(dir, updateSnapshotProtection)); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check snapshot protection: %w", err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	var names []string
 	for _, entry := range entries {
-		if updateSnapshotName.MatchString(entry.Name()) {
+		if !entry.IsDir() && updateSnapshotName.MatchString(entry.Name()) {
 			names = append(names, entry.Name())
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	for _, old := range names[min(len(names), envInt("UPDATE_BACKUP_KEEP", 5)):] {
-		_ = os.Remove(filepath.Join(dir, old))
+	sort.Slice(names, func(i, j int) bool {
+		// Legacy names have only second precision; within that second, place
+		// ordered names first and retain a deterministic order among legacy names.
+		const prefix = "db-pre-update-"
+		si, sj := names[i][len(prefix):len(prefix)+15], names[j][len(prefix):len(prefix)+15]
+		if si != sj {
+			return si > sj
+		}
+		oi, oj := updateOrderedSnapshotName.MatchString(names[i]), updateOrderedSnapshotName.MatchString(names[j])
+		if oi != oj {
+			return oi
+		}
+		return names[i] > names[j]
+	})
+	keep := envInt("UPDATE_BACKUP_KEEP", 5)
+	protectedNames := make(map[string]bool)
+	for _, path := range protected {
+		protectedNames[filepath.Base(path)] = true
 	}
-	return nil
+	// Protected snapshots count toward the retention limit.
+	for _, name := range names {
+		if protectedNames[name] {
+			keep--
+		}
+	}
+	var removeErrs []error
+	for _, name := range names {
+		if protectedNames[name] {
+			continue
+		}
+		if keep > 0 {
+			keep--
+			continue
+		}
+		if err := remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, fmt.Errorf("remove snapshot %s: %w", name, err))
+		}
+	}
+	return errors.Join(removeErrs...)
 }
 
 func verifyUpdateSnapshot(ctx context.Context, path string) error {

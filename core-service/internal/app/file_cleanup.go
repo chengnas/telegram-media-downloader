@@ -150,6 +150,35 @@ func queryPaths(ctx context.Context, tx *sql.Tx, query string) ([]string, error)
 	return paths, rows.Err()
 }
 
+// cleanupPathSafe permits canonical nested paths only when every parent is
+// an ordinary directory and the leaf has no known aliases.
+func cleanupPathSafe(root *os.Root, rootPath, path string, allowDirectory bool) error {
+	name, err := mediaName(path)
+	if err != nil || name != path {
+		return fmt.Errorf("ambiguous cleanup path %q", path)
+	}
+	parts := strings.Split(name, string(filepath.Separator))
+	for i := 1; i < len(parts); i++ {
+		info, err := root.Lstat(filepath.Join(parts[:i]...))
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe cleanup parent for %q", path)
+		}
+	}
+	if allowDirectory {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+	}
+	return rotationPathSafe(filepath.Join(rootPath, filepath.Dir(name)), filepath.Base(name))
+}
+
 // Recheck references while holding the SQLite writer lock so another mutation
 // cannot add a reference between this check and the unlink. Failures remain in
 // the outbox for retry on the next deletion or server start.
@@ -182,35 +211,54 @@ func (a *App) drainFileCleanup(ctx context.Context) error {
 		return err
 	}
 	defer root.Close()
-	owned, err := queryPaths(ctx, tx, `SELECT DISTINCT file_path FROM downloads WHERE file_path IS NOT NULL AND file_path<>''`)
+	owned, err := queryPaths(ctx, tx, `SELECT file_path FROM downloads WHERE file_path IS NOT NULL AND file_path<>'' UNION SELECT path FROM tgdl_ingest_files`)
 	if err != nil {
 		return err
 	}
 	keep := map[string]bool{}
-	// Cleaning separators and resolving internal aliases also protects imports
-	// from Windows and historical paths containing ./ or directory symlinks.
-	key := func(name string) string {
-		if real, err := filepath.EvalSymlinks(filepath.Join(rootPath, name)); err == nil {
-			return real
-		}
-		return filepath.Join(rootPath, name)
-	}
+	ambiguous := false
 	for _, path := range owned {
-		if name, err := mediaName(path); err == nil {
-			keep[key(name)] = true
+		name, err := mediaName(path)
+		if err != nil {
+			ambiguous = true
+			continue
+		}
+		keep[name] = true
+		// A non-canonical name, symlink, hard link or nested path may
+		// refer to another cleanup target. Retain uncertain targets.
+		if err := cleanupPathSafe(root, rootPath, path, false); err != nil && !os.IsNotExist(err) {
+			ambiguous = true
 		}
 	}
 	var failures []error
 	for _, path := range paths {
 		name, pathErr := mediaName(path)
-		if pathErr == nil && !keep[key(name)] {
-			pathErr = root.Remove(name)
+		if pathErr == nil && !keep[name] {
+			// Leave the outbox entry for a later retry if an owner might
+			// alias this target. Retention is not a deletion failure.
+			if ambiguous {
+				continue
+			} else {
+				// Filesystem changes by external actors between inspection
+				// and removal cannot be made atomic here.
+				pathErr = cleanupPathSafe(root, rootPath, name, true)
+				var info os.FileInfo
+				if pathErr == nil {
+					info, pathErr = root.Lstat(name)
+				}
+				if pathErr == nil && !info.Mode().IsRegular() && !info.IsDir() {
+					pathErr = errors.New("non-regular cleanup target")
+				}
+				if pathErr == nil {
+					pathErr = root.Remove(name)
+				}
+			}
 		}
 		if pathErr != nil && !os.IsNotExist(pathErr) {
 			failures = append(failures, fmt.Errorf("media cleanup pending for %q: %w", path, pathErr))
 			continue
 		}
-		if (pathErr == nil || os.IsNotExist(pathErr)) && !keep[key(name)] {
+		if (pathErr == nil || os.IsNotExist(pathErr)) && !keep[name] {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM tgdl_verified_media WHERE REPLACE(path,char(92),'/')=?`, filepath.ToSlash(name)); err != nil {
 				return err
 			}

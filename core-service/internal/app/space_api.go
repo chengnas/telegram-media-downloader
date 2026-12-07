@@ -10,20 +10,13 @@ import (
 // spaceInfo is the single remaining-space accounting used by the space
 // endpoint and the stats push, so both report the same number.
 //
-//   - With a cap, the library must fit both under the cap and on the disk:
-//     remaining is min(cap - used, filesystem free). capRemaining and
-//     filesystemFree are reported alongside so the dashboard can tell the
-//     two limits apart ("cap reached" vs "disk full").
+//   - With a cap, remaining is the lesser of cap remaining and filesystem free.
 //   - Without a cap only the filesystem limits the library.
 //   - "used" is max(DB catalog total, on-disk scan of the downloads
 //     directory), so in-progress .part files and uncatalogued files count
 //     against the cap; diskUsageBytes is the raw scan (see usedBytes).
 //
-// Source names the limit that actually binds the remaining figure: "limit"
-// only when the cap leaves less room than the disk, "filesystem" whenever
-// the disk is the tighter constraint (including the no-cap case). The
-// tooltip must never claim "remaining under the configured limit" while
-// the number is really the disk's free space.
+// Source identifies whether the figure comes from the cap or filesystem.
 type spaceInfo struct {
 	Remaining      int64  `json:"remaining"`
 	Source         string `json:"source"`
@@ -49,21 +42,21 @@ func (a *App) remainingSpace(ctx context.Context) (spaceInfo, error) {
 	if capBytes <= 0 {
 		return info, nil
 	}
-	used, onDisk, err := a.usedBytes(ctx)
+	catalog, err := a.catalogBytesContext(ctx)
 	if err != nil {
 		return spaceInfo{}, err
 	}
+	onDisk, err := a.diskUsageBytes(ctx)
+	if err != nil {
+		return spaceInfo{}, err
+	}
+	used := max(catalog, onDisk)
 	info.UsedBytes = used
 	info.DiskUsageBytes = onDisk
 	info.CapRemaining = max(int64(0), capBytes-used)
-	info.Remaining = min(info.CapRemaining, int64(free))
-	// The source is whichever limit binds the remaining figure, not
-	// merely "a cap is set": with a generous cap the disk is the real
-	// constraint and the tooltip must say so.
-	if info.CapRemaining <= int64(free) {
+	if info.CapRemaining <= info.FilesystemFree {
+		info.Remaining = info.CapRemaining
 		info.Source = "limit"
-	} else {
-		info.Source = "filesystem"
 	}
 	return info, nil
 }

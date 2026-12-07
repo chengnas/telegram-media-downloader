@@ -83,6 +83,8 @@ func (a *App) statsPayload(ctx context.Context) (map[string]any, bool) {
 		stats["remainingSource"] = info.Source
 		stats["capRemaining"] = info.CapRemaining
 		stats["filesystemFree"] = info.FilesystemFree
+	} else {
+		stats["remainingUnavailable"] = true
 	}
 	return stats, true
 }

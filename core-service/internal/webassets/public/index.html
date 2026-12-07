@@ -4201,6 +4201,13 @@
                         </div>
                     </section>
 
+                    <section id="updates-backup-warning" class="hidden bg-tg-orange/15 rounded-xl p-4 mb-3 text-sm text-tg-text" role="alert">
+                        <div class="font-semibold" data-i18n="update.backup.warning">Update backups are protected</div>
+                        <p class="mt-1" data-i18n="update.backup.explanation">Automatic pruning is paused to protect rollback backups. Updates can continue until the capacity limit is reached.</p>
+                        <p id="updates-backup-usage" class="mt-1"></p>
+                        <p class="mt-1" data-i18n="update.backup.recovery">To resume retention, stop all dashboard instances and Watchtower. Confirm no update is running and no retained snapshot is needed for rollback. Remove the marker below, then restart the services.</p>
+                        <code id="updates-backup-marker" class="block mt-1 break-all"></code>
+                    </section>
                     <section id="updates-status-card" class="bg-tg-panel rounded-xl p-4 mb-3">
                         <h3 class="text-tg-text text-sm font-semibold mb-2 flex items-center gap-2">
                             <i class="ri-history-line text-tg-textSecondary"></i>

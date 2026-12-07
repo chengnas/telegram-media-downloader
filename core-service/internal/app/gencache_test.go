@@ -1,92 +1,155 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestGenCacheStaleLoadCannotOverwriteFreshValue reproduces the
-// catalogBytes race: a load that starts before an invalidation finishes
-// after a fresh value was cached, and must not write its older snapshot
-// back over it. The interleaving is driven by channels, not timing, so
-// it fails deterministically on the old unguarded cache.
-func TestGenCacheStaleLoadCannotOverwriteFreshValue(t *testing.T) {
+func TestGenCacheSharesConcurrentLoads(t *testing.T) {
 	c := newGenCache(time.Minute)
-	// Seed the cache with 4.
-	if v, err := c.get(func() (int64, error) { return 4, nil }); err != nil || v != 4 {
-		t.Fatalf("seed = %d, %v", v, err)
-	}
-	// A load that blocks until released, returning the pre-mutation total.
-	release := make(chan struct{})
-	started := make(chan struct{})
-	var once sync.Once
-	staleLoad := func() (int64, error) {
-		once.Do(func() { close(started) })
-		<-release
-		return 8, nil
-	}
-	// The seed expires and the stale load starts.
-	c.invalidate()
-	done := make(chan int64, 1)
-	go func() {
-		v, err := c.get(staleLoad)
-		if err != nil {
-			t.Error(err)
-			return
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	load := func() (int64, error) {
+		if calls.Add(1) == 1 {
+			close(started)
 		}
-		done <- v
-	}()
+		<-release
+		return 42, nil
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := c.get(load)
+			if err != nil || v != 42 {
+				t.Errorf("got %d, %v", v, err)
+			}
+		}()
+	}
 	<-started
-	// While the stale load is in flight a mutation lands: invalidate,
-	// then a fresh load caches the new total.
-	c.invalidate()
-	if v, err := c.get(func() (int64, error) { return 12, nil }); err != nil || v != 12 {
-		t.Fatalf("fresh = %d, %v", v, err)
-	}
 	close(release)
-	if v := <-done; v != 8 {
-		t.Fatalf("stale load returned %d, want 8", v)
-	}
-	// The stale result was returned to its caller, but the cache must
-	// still hold the fresh value.
-	if v, err := c.get(func() (int64, error) { t.Fatal("fresh value must be served from cache"); return 0, nil }); err != nil || v != 12 {
-		t.Fatalf("cached = %d, %v (want 12)", v, err)
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("loads = %d", calls.Load())
 	}
 }
 
-// TestGenCacheNewerLoadWins covers the same hazard without any
-// invalidation: two loads miss at once, the earlier-started one finishes
-// last, and its older result must not overwrite the newer load's value.
-func TestGenCacheNewerLoadWins(t *testing.T) {
+func TestGenCacheInvalidatedLoadCannotReturnOrOverwriteOldValue(t *testing.T) {
 	c := newGenCache(time.Minute)
-	slowRelease := make(chan struct{})
-	slowStarted := make(chan struct{})
-	var once sync.Once
-	slowLoad := func() (int64, error) {
-		once.Do(func() { close(slowStarted) })
-		<-slowRelease
-		return 8, nil
+	started, release := make(chan struct{}), make(chan struct{})
+	result := make(chan int64, 1)
+	go func() { v, _ := c.get(func() (int64, error) { close(started); <-release; return 1, nil }); result <- v }()
+	<-started
+	c.invalidate()
+	if v, err := c.get(func() (int64, error) { return 2, nil }); err != nil || v != 2 {
+		t.Fatalf("fresh = %d, %v", v, err)
 	}
-	slowDone := make(chan int64, 1)
+	close(release)
+	if v := <-result; v != 2 {
+		t.Fatalf("old caller returned %d", v)
+	}
+	if v, _ := c.get(func() (int64, error) { return 3, nil }); v != 2 {
+		t.Fatalf("cached = %d", v)
+	}
+}
+
+type observedContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestGenCacheWaiterCancellationDoesNotCancelLoad(t *testing.T) {
+	c := newGenCache(time.Minute)
+	started, release := make(chan struct{}), make(chan struct{})
+	result := make(chan int64, 1)
 	go func() {
-		v, err := c.get(slowLoad)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		slowDone <- v
+		v, _ := c.getContext(context.Background(), func() (int64, error) {
+			close(started)
+			<-release
+			return 42, nil
+		})
+		result <- v
 	}()
-	<-slowStarted
-	// A second load starts and finishes while the first is still running.
-	if v, err := c.get(func() (int64, error) { return 12, nil }); err != nil || v != 12 {
-		t.Fatalf("newer load = %d, %v", v, err)
+	<-started
+	base, cancel := context.WithCancel(context.Background())
+	ctx := &observedContext{Context: base, waiting: make(chan struct{})}
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := c.getContext(ctx, func() (int64, error) { return 0, errors.New("unexpected load") })
+		waiter <- err
+	}()
+	<-ctx.waiting
+	cancel()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("waiter did not exit")
 	}
-	close(slowRelease)
-	if v := <-slowDone; v != 8 {
-		t.Fatalf("slow load returned %d, want 8", v)
+	close(release)
+	select {
+	case v := <-result:
+		if v != 42 {
+			t.Fatalf("load returned %d", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("load did not finish")
 	}
-	if v, err := c.get(func() (int64, error) { t.Fatal("newer value must be served from cache"); return 0, nil }); err != nil || v != 12 {
-		t.Fatalf("cached = %d, %v (want 12)", v, err)
+}
+
+func TestGenCacheRetriesCanceledSharedLoad(t *testing.T) {
+	c := newGenCache(time.Minute)
+	started, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_, _ = c.getContext(context.Background(), func() (int64, error) {
+			close(started)
+			<-release
+			return 0, context.Canceled
+		})
+	}()
+	<-started
+	result := make(chan int64, 1)
+	ctx := &observedContext{Context: context.Background(), waiting: make(chan struct{})}
+	go func() {
+		v, err := c.getContext(ctx, func() (int64, error) { return 7, nil })
+		if err != nil {
+			t.Errorf("retry: %v", err)
+		}
+		result <- v
+	}()
+	<-ctx.waiting
+	close(release)
+	select {
+	case v := <-result:
+		if v != 7 {
+			t.Fatalf("retry = %d", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retry did not finish")
+	}
+}
+
+func TestGenCacheDoesNotCacheErrors(t *testing.T) {
+	c := newGenCache(time.Minute)
+	failure := errors.New("scan failed")
+	if _, err := c.get(func() (int64, error) { return 0, failure }); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if v, err := c.get(func() (int64, error) { return 7, nil }); err != nil || v != 7 {
+		t.Fatalf("retry = %d, %v", v, err)
 	}
 }
