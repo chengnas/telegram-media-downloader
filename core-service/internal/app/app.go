@@ -60,9 +60,12 @@ type App struct {
 	bootID               string
 	fullBackups          fullBackupDownloads
 	imports              importState
+	relink               relinkState
 	archiveJobs          archiveJobState
 	topicNames           topicNameCache
 	topicListerOverride  topicLister
+	topicCreatorOverride topicCreator
+	topicMirrorMu        sync.Mutex
 	httpOptions          HTTPOptions
 	proxyPolicy          proxyPolicy
 	webPolicy            webPolicyCache
@@ -142,6 +145,8 @@ type App struct {
 	purges               map[string]purgeRecord
 	maintenanceJobMu     sync.Mutex
 	maintenanceJobWG     sync.WaitGroup
+	maintenanceActive    atomic.Int64 // background jobs running now (keeps the computer awake, #135)
+	power                powerKeeper
 	maintenanceClosed    bool
 	dedupLastScan        map[string]any
 	dedupScanStatus      map[string]any
@@ -318,6 +323,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	a.monitor.SetLiveRoute(a.routeLiveScan)
 	a.monitor.SetUpdateObserver(a.observeRescueUpdate)
 	a.monitor.SetMessageArchiver(a.archiveLiveMessage)
+	a.monitor.SetJobObserver(a.relayJobEvent)
 	a.forwarder, a.forwards = a.monitor, make(chan struct{}, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.handleHealth)
@@ -375,6 +381,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	registerArchiveLocationRoutes(mux, a)
 	registerMessageArchiveRoutes(mux, a)
 	registerImportRoutes(mux, a)
+	registerRelinkRoutes(mux, a)
 	registerShareRoutes(mux, a)
 	registerReadRoutes(mux, read, a.requireSession)
 	mux.HandleFunc("GET /ws", a.handleWebSocket)
@@ -395,7 +402,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		a.Close()
 		return nil, fmt.Errorf("recover history jobs: %w", err)
 	}
-	a.applyDownloadSpeed(stored)
+	a.applyDownloadSettings(stored)
 	a.backups, err = backup.NewManager(a.ctx, backup.Options{
 		Writer: db.Writer, Reader: db.Reader, DataDir: a.dataDir, DownloadsDir: a.downloadsDir, Secret: a.shareSecret,
 		Publish: func(kind string, payload map[string]any) {

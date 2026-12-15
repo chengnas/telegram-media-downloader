@@ -136,9 +136,16 @@ let forwardOnly = false;
 // View state — survives across navigations to the same page.
 const view = {
     filter: 'current', // active/queued downloads
-    sort: 'addedAt', // 'addedAt' | 'size' | 'progress' | 'group' | 'filename'
+    // 'queue' (download order) | 'addedAt' | 'size' | 'remaining' | 'progress'
+    // | 'speed' | 'eta' | 'priority' | 'group' | 'filename'
+    sort: 'addedAt',
     sortDir: 'desc',
     search: '',
+    // Combinable filters (#140): media kinds, chats and a size range in MB.
+    kinds: new Set(),
+    chats: new Set(),
+    sizeMin: null,
+    sizeMax: null,
     scrollTop: 0,
     booted: false,
     visible: false,
@@ -382,7 +389,7 @@ function scheduleSelectionRender() {
 // Run a multi-row server action over the current selection. Coalesces
 // the `keys` snapshot up front so a slow round-trip can't act on a
 // stale set if the user keeps tweaking the selection mid-flight.
-async function runBatchAction(action) {
+async function runBatchAction(action, priority) {
     if (_selected.size === 0) return;
     const keys = Array.from(_selected);
     try {
@@ -409,7 +416,10 @@ async function runBatchAction(action) {
             )
                 return;
         }
-        const r = await api.post('/api/queue/batch', { keys, action });
+        const r = await api.post(
+            '/api/queue/batch',
+            action === 'priority' ? { keys, action, priority } : { keys, action },
+        );
         // The downloader's per-key `queue_changed` events update each
         // row, but `dismiss` is a client-only "drop from view" — handle
         // it here so the UI reacts immediately for done/failed rows.
@@ -417,12 +427,21 @@ async function runBatchAction(action) {
             for (const k of keys) remove(k);
             scheduleStructuralRender();
         }
+        if (action === 'priority') {
+            const value = { high: 1, normal: 0, low: -1 }[priority] ?? 0;
+            for (const k of keys) {
+                const j = store.get(k);
+                if (j && _isLive(j.status)) j.priority = value;
+            }
+            _storeVersion++;
+            scheduleStructuralRender();
+            requestResync();
+        }
+        const done = r?.ok ?? keys.length;
         showToast(
-            i18nTf(
-                'queue.toast.batch_done',
-                { ok: r?.ok ?? keys.length, action },
-                `${r?.ok ?? keys.length} updated (${action})`,
-            ),
+            action === 'priority'
+                ? i18nTf('queue.toast.priority_done', { n: done }, `Priority changed for ${done} downloads`)
+                : i18nTf('queue.toast.batch_done', { ok: done, action }, `${done} updated (${action})`),
             'success',
         );
         selectionClear();
@@ -492,7 +511,7 @@ function patchProgress(payload) {
         total,
         bps,
         eta,
-        status: 'active',
+        status: prev?.status === 'paused' ? 'paused' : 'active',
         addedAt: prev?.addedAt || Date.now(),
         accountId: payload.accountId ?? prev?.accountId ?? null,
         accountName: payload.accountName ?? prev?.accountName ?? null,
@@ -517,23 +536,7 @@ function loadSnapshot() {
 
 async function fetchAndApplySnapshot() {
     try {
-        const snap = await api.get('/api/queue/snapshot');
-        // Wipe local state and rebuild from the authoritative server snapshot.
-        store.clear();
-        statusCounts.clear();
-        _finishedCount = 0;
-        _storeVersion++;
-        globalPaused = !!snap.globalPaused;
-        engineRunning = !!snap.engineRunning;
-        maxSpeedConfig = snap.maxSpeed ?? null;
-        forwardIntervalConfig = Number(snap.forwardQueue?.intervalSec ?? 1);
-        for (const j of snap.active || []) upsert({ ...j });
-        for (const j of snap.queued || []) upsert({ ...j });
-        for (const j of snap.recent || []) upsert({ ...j });
-        renderForwardQueue(snap.forwardQueue || {});
-        renderChips();
-        view.booted = true;
-        scheduleStructuralRender();
+        applySnapshot(await api.get('/api/queue/snapshot'));
     } catch (e) {
         if (e.status !== 401) {
             forwardQueueData = { error: true };
@@ -548,6 +551,92 @@ async function fetchAndApplySnapshot() {
             renderForwardQueue(forwardQueueData);
         }
     }
+}
+
+// Wipe local state and rebuild from the authoritative server snapshot.
+function applySnapshot(snap) {
+    _lastReconcile = Date.now();
+    store.clear();
+    statusCounts.clear();
+    _finishedCount = 0;
+    _storeVersion++;
+    globalPaused = !!snap.globalPaused;
+    engineRunning = !!snap.engineRunning;
+    maxSpeedConfig = snap.maxSpeed ?? null;
+    forwardIntervalConfig = Number(snap.forwardQueue?.intervalSec ?? 1);
+    for (const j of snap.active || []) upsert({ ...j });
+    for (const j of snap.queued || []) upsert({ ...j });
+    for (const j of snap.recent || []) upsert({ ...j });
+    renderForwardQueue(snap.forwardQueue || {});
+    renderChips();
+    view.booted = true;
+    scheduleStructuralRender();
+}
+
+// ============ Reconcile ============
+// Live events can be missed: the socket reconnects, a busy browser tab
+// drops frames, or a job ends on a path that sends no event. So the page
+// re-reads the server snapshot after every reconnect, every RECONCILE_MS
+// while it is on screen, and soon after an event names a row it doesn't
+// have. When the rows and statuses still match, only progress numbers are
+// patched (no list rebuild, so scroll and selection stay put).
+const RECONCILE_MS = 30000;
+const RESYNC_MIN_GAP_MS = 5000;
+let _lastReconcile = 0;
+let _resyncTimer = null;
+function _isLive(status) {
+    return status === 'active' || status === 'queued' || status === 'paused';
+}
+function reconcileMatches(snap) {
+    const keys = new Set();
+    for (const j of [...(snap.active || []), ...(snap.queued || [])]) {
+        const cur = store.get(j.key);
+        if (!cur || cur.status !== j.status) return false;
+        if ((cur.priority || 0) !== (j.priority || 0) || cur.queuePos !== j.queuePos) return false;
+        keys.add(j.key);
+    }
+    for (const [k, v] of store) if (_isLive(v.status) && !keys.has(k)) return false;
+    return !!snap.globalPaused === globalPaused && !!snap.engineRunning === engineRunning;
+}
+async function reconcileSnapshot() {
+    if (_snapshotInFlight) return _snapshotInFlight;
+    _lastReconcile = Date.now();
+    let snap;
+    try {
+        snap = await api.get('/api/queue/snapshot');
+    } catch {
+        return; // The next tick retries; a background check never toasts.
+    }
+    if (!reconcileMatches(snap)) {
+        applySnapshot(snap);
+        return;
+    }
+    for (const j of snap.active || []) patchProgress(j);
+    // Finished rows can still change their forward state (Done hides rows
+    // that are still forwarding).
+    let forwardMoved = false;
+    for (const j of snap.recent || []) {
+        const cur = store.get(j.key);
+        if (cur && (cur.forwardStatus || null) !== (j.forwardStatus || null)) {
+            cur.forwardStatus = j.forwardStatus || null;
+            forwardMoved = true;
+        }
+    }
+    if (forwardMoved) {
+        _storeVersion++;
+        invalidateFilterCache();
+        scheduleStructuralRender();
+    }
+    renderForwardQueue(snap.forwardQueue || {});
+    scheduleRender();
+}
+function requestResync() {
+    if (_resyncTimer) return;
+    const wait = Math.max(0, _lastReconcile + RESYNC_MIN_GAP_MS - Date.now());
+    _resyncTimer = setTimeout(() => {
+        _resyncTimer = null;
+        void reconcileSnapshot();
+    }, wait);
 }
 
 function renderForwardQueue(data) {
@@ -768,8 +857,18 @@ document.addEventListener('click', async (event) => {
 //   - structural change (add/remove a row, mass status flip)  → scheduleStructuralRender()
 //   - per-row update (progress, speed, single status change)   → scheduleRender() (in-place patch)
 function handleWs(msg) {
+    if (msg.type === '__ws_open') {
+        // Every reconnect: what happened while the socket was down is only
+        // in the server snapshot.
+        if (view.booted) requestResync();
+        return;
+    }
     if (msg.type === 'forward_queue_changed') {
-        loadSnapshot();
+        // Busy forwarding sends this many times a second. Re-read the
+        // snapshot at most every few seconds and patch in place when the
+        // download rows still match, instead of rebuilding the page (#145).
+        if (view.booted) requestResync();
+        else loadSnapshot();
         return;
     }
     if (msg.type === 'monitor_state') {
@@ -827,6 +926,17 @@ function handleWs(msg) {
                     remove(k);
             }
             scheduleStructuralRender();
+            return;
+        }
+        // Priorities and the schedule policy move jobs in the download
+        // order; the snapshot carries the new order (queuePos).
+        if (p.op === 'priority' || p.op === 'schedule' || (p.op === 'batch' && p.action === 'priority')) {
+            if (p.op === 'priority' && p.key && store.has(p.key)) {
+                store.get(p.key).priority = Number(p.priority || 0);
+                _storeVersion++;
+                scheduleStructuralRender();
+            }
+            requestResync();
             return;
         }
         if (!p.key) {
@@ -887,8 +997,53 @@ function handleWs(msg) {
         return;
     }
     if (msg.type === 'download_progress' && msg.payload?.key) {
+        const cur = store.get(msg.payload.key);
+        // A row we never saw (it started while the socket was down):
+        // fetch it with its name and size rather than invent a blank row.
+        if (!cur) {
+            requestResync();
+            return;
+        }
+        // A late sample must not reopen a row that already finished.
+        if (!_isLive(cur.status)) return;
         patchProgress(msg.payload);
         scheduleRender();
+        return;
+    }
+    if (msg.type === 'download_requeued' && msg.payload?.key) {
+        // A retry, a flood wait or a cancelled attempt: back to the queue.
+        const cur = store.get(msg.payload.key);
+        if (cur?.status === 'active') {
+            upsert({ ...cur, status: 'queued', progress: 0, received: 0, bps: 0, eta: null });
+            scheduleRender();
+        }
+        return;
+    }
+    if (msg.type === 'download_finished' && msg.payload?.key) {
+        // download_complete has usually marked the row done already; this
+        // covers jobs that end without a file (forward-only, duplicates).
+        const cur = store.get(msg.payload.key);
+        if (cur && _isLive(cur.status)) {
+            const total = cur.total || cur.fileSize || 0;
+            upsert({
+                ...cur,
+                status: 'done',
+                progress: 100,
+                received: total,
+                bps: 0,
+                eta: 0,
+                finishedAt: Date.now(),
+            });
+            scheduleRender();
+        }
+        return;
+    }
+    if (msg.type === 'download_skipped' && msg.payload?.key) {
+        const cur = store.get(msg.payload.key);
+        if (cur && _isLive(cur.status)) {
+            upsert({ ...cur, status: 'cancelled', bps: 0, eta: null, finishedAt: Date.now() });
+            scheduleRender();
+        }
         return;
     }
     if (msg.type === 'download_complete' && msg.payload?.key) {
@@ -1057,14 +1212,90 @@ document.getElementById('queue-forward-backfill-form')?.addEventListener('input'
 let _filteredCache = null;
 let _filteredCacheTag = '';
 
+// Media kinds of the queue filter. The server stores Telegram's type
+// (photo, video, audio, gif, sticker, document); voice notes are Opus
+// audio, so they are told apart by their .ogg/.oga/.opus name.
+const VOICE_EXT = new Set(['ogg', 'oga', 'opus']);
+export function jobKind(j) {
+    const t = String(j.mediaType || '').toLowerCase();
+    const ext = String(j.fileName || '').split('.').pop().toLowerCase();
+    if (t === 'photo' || t === 'photos' || t === 'image') return 'photos';
+    if (t === 'video' || t === 'videos') return 'videos';
+    if (t === 'gif' || t === 'gifs') return 'gifs';
+    if (t === 'sticker' || t === 'stickers') return 'stickers';
+    if (t === 'voice') return 'voice';
+    if (t === 'audio') return VOICE_EXT.has(ext) ? 'voice' : 'audio';
+    return 'files';
+}
+const KIND_ORDER = ['photos', 'videos', 'files', 'audio', 'voice', 'gifs', 'stickers'];
+
+function filterCount() {
+    return (
+        view.kinds.size +
+        view.chats.size +
+        (view.sizeMin != null ? 1 : 0) +
+        (view.sizeMax != null ? 1 : 0)
+    );
+}
+
+function filterTag() {
+    return `${[...view.kinds].sort()}|${[...view.chats].sort()}|${view.sizeMin}|${view.sizeMax}`;
+}
+
+const MB = 1024 * 1024;
+const LIVE_RANK = { active: 0, paused: 1, queued: 2 };
+
+function sortValue(j, sort) {
+    switch (sort) {
+        case 'size':
+            return j.fileSize || 0;
+        case 'remaining':
+            return Math.max(0, (j.fileSize || j.total || 0) - (j.status === 'done' ? j.fileSize || 0 : j.received || 0));
+        case 'progress':
+            return j.status === 'done' ? 100 : j.progress || 0;
+        case 'speed':
+            return j.status === 'active' ? j.bps || 0 : 0;
+        case 'eta':
+            // Unknown ETAs sort last in ascending order.
+            return j.status === 'active' && j.eta != null ? j.eta : Number.MAX_SAFE_INTEGER;
+        case 'priority':
+            return Number(j.priority || 0);
+        case 'group':
+            return getGroupName(j.groupId, { fallback: j.groupName || '' }) || '';
+        case 'filename':
+            return j.fileName || '';
+        default:
+            return j.addedAt || 0;
+    }
+}
+
+// Download order: running jobs, then the queue in the order the engine
+// will start it (server queuePos), then everything else newest first.
+function compareQueueOrder(a, b) {
+    const ra = LIVE_RANK[a.status] ?? 3;
+    const rb = LIVE_RANK[b.status] ?? 3;
+    if (ra !== rb) return ra - rb;
+    if (ra === 3) return (b.finishedAt || b.addedAt || 0) - (a.finishedAt || a.addedAt || 0);
+    const pa = a.queuePos ?? Number.MAX_SAFE_INTEGER;
+    const pb = b.queuePos ?? Number.MAX_SAFE_INTEGER;
+    if (pa !== pb) return pa - pb;
+    return (a.addedAt || 0) - (b.addedAt || 0);
+}
+
 function getFilteredSorted() {
-    const tag = `${view.filter}|${view.sort}|${view.sortDir}|${view.search}|${_storeVersion}`;
+    const tag = `${view.filter}|${view.sort}|${view.sortDir}|${view.search}|${filterTag()}|${_storeVersion}`;
     if (tag === _filteredCacheTag && _filteredCache) return _filteredCache;
     const filterFn = (STATUS_FILTERS.find((f) => f.id === view.filter) || STATUS_FILTERS[0]).match;
     const q = view.search.trim().toLowerCase();
+    const minBytes = view.sizeMin != null ? view.sizeMin * MB : null;
+    const maxBytes = view.sizeMax != null ? view.sizeMax * MB : null;
     const out = [];
     for (const job of store.values()) {
         if (!filterFn(job)) continue;
+        if (view.kinds.size && !view.kinds.has(jobKind(job))) continue;
+        if (view.chats.size && !view.chats.has(String(job.groupId))) continue;
+        if (minBytes != null && (job.fileSize || 0) < minBytes) continue;
+        if (maxBytes != null && (job.fileSize || 0) > maxBytes) continue;
         if (q) {
             const name = (job.fileName || '').toLowerCase();
             const group = (
@@ -1075,26 +1306,17 @@ function getFilteredSorted() {
         out.push(job);
     }
     const dir = view.sortDir === 'asc' ? 1 : -1;
-    const get = (j) => {
-        switch (view.sort) {
-            case 'size':
-                return j.fileSize || 0;
-            case 'progress':
-                return j.progress || 0;
-            case 'group':
-                return getGroupName(j.groupId, { fallback: j.groupName || '' }) || '';
-            case 'filename':
-                return j.fileName || '';
-            default:
-                return j.addedAt || 0;
-        }
-    };
-    out.sort((a, b) => {
-        const av = get(a);
-        const bv = get(b);
-        if (typeof av === 'string') return av.localeCompare(bv) * dir;
-        return ((av || 0) - (bv || 0)) * dir;
-    });
+    if (view.sort === 'queue') {
+        // Ascending = the next job to start at the top.
+        out.sort((a, b) => compareQueueOrder(a, b) * dir);
+    } else {
+        out.sort((a, b) => {
+            const av = sortValue(a, view.sort);
+            const bv = sortValue(b, view.sort);
+            if (typeof av === 'string') return av.localeCompare(bv) * dir;
+            return ((av || 0) - (bv || 0)) * dir || compareQueueOrder(a, b);
+        });
+    }
     _filteredCache = out;
     _filteredCacheTag = tag;
     return out;
@@ -1150,7 +1372,7 @@ function renderChips() {
     const downloadResume = document.getElementById('queue-download-resume');
     const downloadControls = document.querySelector('[data-queue-bucket="download"]');
     const forwardControls = document.querySelector('[data-queue-bucket="forward"]');
-    if (downloadControls) downloadControls.classList.toggle('hidden', forwardOnly);
+    if (downloadControls) downloadControls.classList.toggle('hidden', !!forwardOnly);
     if (forwardControls) forwardControls.classList.toggle('hidden', !forwardOnly);
     if (downloadPause) downloadPause.classList.toggle('hidden', !!globalPaused);
     if (downloadResume) downloadResume.classList.toggle('hidden', !globalPaused);
@@ -1227,7 +1449,7 @@ function renderChips() {
         if (countEl && countEl.textContent !== n) countEl.textContent = n;
     }
     for (const btn of host.querySelectorAll('[data-forward-view]')) {
-        const active = forwardOnly;
+        const active = !!forwardOnly;
         for (const c of CHIP_ACTIVE_CLS) btn.classList.toggle(c, active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
         for (const c of CHIP_IDLE_CLS) btn.classList.toggle(c, !active);
@@ -1269,6 +1491,9 @@ function _renderEmpty() {
         );
         b = i18nT('queue.empty.search_body', 'Search looks at file names and chat names.');
         showAll = view.filter !== 'all';
+    } else if (filterCount() > 0) {
+        t = i18nT('queue.filters.empty_title', 'No downloads match these filters');
+        b = i18nT('queue.filters.empty_body', 'Change or clear the media type, chat and size filters.');
     } else if (view.filter === 'current') {
         t = i18nT('queue.empty.current_title', 'Nothing downloading right now');
         b = i18nT(
@@ -1296,6 +1521,7 @@ function _renderEmpty() {
 // arms the load-more sentinel for further pages. Called when the
 // filter/sort/search changes, or on the very first paint.
 function renderRows() {
+    renderFilterPanel();
     const viewport = document.getElementById('queue-viewport');
     const rowsHost = document.getElementById('queue-rows');
     const empty = document.getElementById('queue-empty');
@@ -1555,22 +1781,20 @@ function _patchRowNode(rowEl, job) {
     // Progress bar
     const bar = rowEl.querySelector('[data-row-bar]');
     if (bar) bar.style.width = pct + '%';
-    // Numeric progress label
-    const pctLbl = rowEl.querySelector('[data-row-pct]');
-    if (pctLbl) pctLbl.textContent = pct + '%';
-    // Transferred bytes / total / speed line
-    const meta = rowEl.querySelector('[data-row-meta]');
-    if (meta) {
-        const total = job.total || job.fileSize || 0;
-        const sizeLine = total
-            ? `${formatBytes(job.received || 0)} / ${formatBytes(total)}`
-            : job.received
-              ? formatBytes(job.received)
-              : '';
-        const speed = job.bps ? `${formatBytes(job.bps)}/s` : '';
-        const eta = job.eta != null ? formatEta(job.eta) : '';
-        meta.textContent = [sizeLine, speed, eta].filter(Boolean).join(' · ');
-    }
+    // Every row has a mobile card and a desktop grid with their own
+    // labels (#137): each live value has a hook per layout, and every
+    // match is patched, not just the first (the hidden one).
+    const set = (selector, text) => {
+        for (const el of rowEl.querySelectorAll(selector)) if (el.textContent !== text) el.textContent = text;
+    };
+    const live = rowLiveText(job);
+    set('[data-row-pct]', live.pct);
+    set('[data-row-pct-desktop]', live.pctDesktop);
+    set('[data-row-size]', live.size);
+    set('[data-row-speed]', live.speed);
+    set('[data-row-eta]', live.eta);
+    // Mobile card: transferred / total · speed · ETA in one line.
+    set('[data-row-meta]', live.mobileMeta);
     // Status pill — only DOM-touch when the status actually changed
     const pillEl = rowEl.querySelector('[data-row-status]');
     if (pillEl && pillEl.dataset.status !== job.status) {
@@ -1583,6 +1807,29 @@ function _patchRowNode(rowEl, job) {
         const newRow = tmp.firstElementChild;
         if (newRow) rowEl.replaceWith(newRow);
     }
+}
+
+// The changing text of a row, shared by renderRow and _patchRowNode so a
+// live update shows exactly what a full redraw would.
+function rowLiveText(j) {
+    const isDone = j.status === 'done';
+    const active = j.status === 'active';
+    const pct = isDone ? 100 : Math.max(0, Math.min(100, j.progress || 0));
+    const total = j.total || j.fileSize || 0;
+    const pctText = isDone || j.status === 'queued' ? '' : `${Math.floor(pct)}%`;
+    const received = j.received || 0;
+    const speed = active && j.bps ? `${formatBytes(j.bps)}/s` : '';
+    const eta = active && j.eta != null ? formatEta(j.eta) : '';
+    const sizeLine = total ? `${formatBytes(received)} / ${formatBytes(total)}` : received ? formatBytes(received) : '';
+    return {
+        pct: pctText,
+        // Desktop: the bytes so far next to the percent while it runs.
+        pctDesktop: pctText && active && received ? `${pctText} · ${formatBytes(received)}` : pctText,
+        size: total ? formatBytes(total) : j.status === 'queued' ? '…' : '—',
+        speed: speed || '—',
+        eta: eta || '—',
+        mobileMeta: active ? [sizeLine, speed, eta].filter(Boolean).join(' · ') : total ? formatBytes(total) : '',
+    };
 }
 
 function renderRow(j) {
@@ -1618,9 +1865,10 @@ function renderRow(j) {
     const pct = isDone ? 100 : Math.max(0, Math.min(100, j.progress || 0));
     // Size is only meaningful once Telegram has told us; show "—" only
     // while the job is queued and the size is genuinely unknown.
-    const sizeStr = j.fileSize ? formatBytes(j.fileSize) : j.status === 'queued' ? '…' : '—';
-    const speedStr = j.status === 'active' && j.bps ? `${formatBytes(j.bps)}/s` : '—';
-    const etaStr = j.status === 'active' && j.eta != null ? formatEta(j.eta) : '—';
+    const liveText = rowLiveText(j);
+    const sizeStr = liveText.size;
+    const speedStr = liveText.speed;
+    const etaStr = liveText.eta;
 
     const pillCls =
         {
@@ -1641,7 +1889,15 @@ function renderRow(j) {
         failed: i18nT('queue.forward.failed', 'Forward failed'),
         interrupted: i18nT('queue.forward.interrupted', 'Forward interrupted by restart'),
     };
+    const live = j.status === 'queued' || j.status === 'paused' || j.status === 'active';
+    const priorityLabel =
+        live && Number(j.priority) > 0
+            ? `<span class="text-tg-blue inline-flex items-center gap-0.5" data-row-priority="high" title="${escapeHtml(i18nT('queue.priority.tooltip', 'Download priority'))}"><i class="ri-arrow-up-double-line"></i>${escapeHtml(i18nT('queue.priority.high', 'High priority'))}</span>`
+            : live && Number(j.priority) < 0
+              ? `<span class="inline-flex items-center gap-0.5" data-row-priority="low" title="${escapeHtml(i18nT('queue.priority.tooltip', 'Download priority'))}"><i class="ri-arrow-down-double-line"></i>${escapeHtml(i18nT('queue.priority.low', 'Low priority'))}</span>`
+              : '';
     const lifecycle = [
+        priorityLabel,
         originLabel ? `<span title="${escapeHtml(i18nT('queue.origin.tooltip', 'Queue source'))}">${escapeHtml(originLabel)}</span>` : '',
         forwardLabels[j.forwardStatus] ? `<span title="${escapeHtml(i18nT('queue.forward.tooltip', 'Auto-forward status'))}">${escapeHtml(forwardLabels[j.forwardStatus])}</span>` : '',
         j.localDeleted ? `<span title="${escapeHtml(i18nT('queue.deleted.tooltip', 'Local file deleted after forwarding'))}">${escapeHtml(i18nT('queue.deleted', 'Deleted after forward'))}</span>` : '',
@@ -1735,7 +1991,7 @@ function renderRow(j) {
     // Hide the % under a finished bar (label is redundant against the
     // pill) and show "100%" only while in-flight so the progress feedback
     // stays meaningful.
-    const pctLabel = isDone ? '' : j.status === 'queued' ? '' : `${pct}%`;
+    const pctLabel = isDone ? '' : j.status === 'queued' ? '' : `${Math.floor(pct)}%`;
 
     // Per-row selection checkbox — `data-row-select` lets the click
     // delegate toggle the checked state without re-rendering the whole
@@ -1751,7 +2007,8 @@ function renderRow(j) {
                 aria-label="Select row">
         </span>`;
 
-    // The hooks `data-row-bar`, `data-row-pct`, `data-row-meta`, and
+    // The hooks `data-row-bar`, `data-row-pct(-desktop)`, `data-row-meta`,
+    // `data-row-size`, `data-row-speed`, `data-row-eta` and
     // `data-row-status` let `_patchRowNode()` update only the changing
     // bits on every WS progress tick (no full re-render of the row).
     const rowSelClass = isSelected ? ' bg-tg-blue/10' : '';
@@ -1787,22 +2044,21 @@ function renderRow(j) {
                     ${j.error ? `<span class="text-tg-textSecondary/40">·</span><span class="text-red-400/80 truncate">${escapeHtml(j.error)}</span>` : ''}
                 </div>
             </div>
-            <div class="hidden md:block text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(sizeStr)}</div>
+            <div data-row-size class="hidden md:block text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(sizeStr)}</div>
             <div class="mt-1.5 md:mt-0">
                 <div class="h-1.5 bg-tg-bg/60 rounded overflow-hidden">
                     <div data-row-bar class="h-full ${j.status === 'failed' ? 'bg-red-500' : isDone ? 'bg-tg-green' : 'bg-tg-blue'} transition-all" style="width: ${pct}%"></div>
                 </div>
                 <div class="flex items-center gap-2 mt-0.5 md:hidden">
                     <span data-row-pct class="text-[10px] text-tg-textSecondary tabular-nums">${escapeHtml(pctLabel)}</span>
-                    <span class="text-[10px] text-tg-textSecondary tabular-nums">${escapeHtml(sizeStr)}</span>
-                    <span data-row-meta class="text-[10px] text-tg-textSecondary tabular-nums">${escapeHtml(speedStr !== '—' ? speedStr : '')}</span>
+                    <span data-row-meta class="text-[10px] text-tg-textSecondary tabular-nums">${escapeHtml(liveText.mobileMeta)}</span>
                     <span data-row-status data-status="${escapeHtml(j.status)}" class="text-[10px] px-1.5 py-0.5 rounded-full ${pillCls} ml-auto">${escapeHtml(pillLabel)}</span>
                     ${actions.length ? `<span class="flex items-center gap-1.5">${actions.join('')}</span>` : ''}
                 </div>
-                <div data-row-pct class="hidden md:block text-[10px] text-tg-textSecondary tabular-nums mt-0.5">${escapeHtml(pctLabel)}</div>
+                <div data-row-pct-desktop class="hidden md:block text-[10px] text-tg-textSecondary tabular-nums mt-0.5 truncate">${escapeHtml(liveText.pctDesktop)}</div>
             </div>
-            <div class="hidden md:block" data-row-meta><span class="text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(speedStr)}</span></div>
-            <div class="hidden md:block text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(etaStr)}</div>
+            <div data-row-speed class="hidden md:block text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(speedStr)}</div>
+            <div data-row-eta class="hidden md:block text-xs text-tg-textSecondary text-right tabular-nums">${escapeHtml(etaStr)}</div>
             <div class="hidden md:block"><span data-row-status data-status="${escapeHtml(j.status)}" class="text-[11px] px-2 py-0.5 rounded-full ${pillCls}">${escapeHtml(pillLabel)}</span>${dupBadge}</div>
             <div class="hidden md:flex items-center justify-end gap-1">${actions.join('')}</div>
             </div></div>
@@ -2092,6 +2348,14 @@ export function initQueue() {
     if (_wired) return;
     _wired = true;
     ws.on('*', handleWs);
+    setInterval(() => {
+        if (!view.visible || !view.booted || document.hidden || forwardOnly) return;
+        if (Date.now() - _lastReconcile < RECONCILE_MS) return;
+        void reconcileSnapshot();
+    }, 5000);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && view.visible && view.booted) requestResync();
+    });
     subscribeMonitorStatus((status) => {
         if (!status) return;
         monitorCounts = {
@@ -2107,7 +2371,10 @@ export function initQueue() {
 
 export async function showQueuePage(params = {}) {
     view.visible = true;
-    const isForwardRoute = params.status === 'forward' || params.status?.startsWith('forward_');
+    // A boolean: classList.toggle(cls, undefined) flips the class instead
+    // of removing it, so on #/queue every live update used to flash the
+    // Forward chip and hide/show the download controls (#145).
+    const isForwardRoute = params.status === 'forward' || !!params.status?.startsWith('forward_');
     forwardOnly = isForwardRoute;
     forwardQueuePage = 1;
     if (isForwardRoute) {
@@ -2193,7 +2460,7 @@ function wireMoreMenu() {
             'queue-bucket-actions-menu-slot',
             '(min-width: 1440px)',
         ],
-        ['queue-sort', 'queue-sort-inline', 'queue-sort-menu-slot', '(min-width: 640px)'],
+        ['queue-sort-group', 'queue-sort-inline', 'queue-sort-menu-slot', '(min-width: 640px)'],
     ];
     for (const [id, inlineId, menuId, query] of moves) {
         const el = document.getElementById(id);
@@ -2211,6 +2478,186 @@ function wireMoreMenu() {
         place();
         mq.addEventListener?.('change', place);
     }
+}
+
+
+// ============ Sort direction + filters (#140) ============
+const VIEW_PREFS_KEY = 'tgdl.queue.view';
+
+function saveViewPrefs() {
+    try {
+        localStorage.setItem(
+            VIEW_PREFS_KEY,
+            JSON.stringify({
+                sort: view.sort,
+                sortDir: view.sortDir,
+                kinds: [...view.kinds],
+                chats: [...view.chats],
+                sizeMin: view.sizeMin,
+                sizeMax: view.sizeMax,
+            }),
+        );
+    } catch {
+        /* private mode: the view simply isn't remembered */
+    }
+}
+
+function loadViewPrefs() {
+    let saved;
+    try {
+        saved = JSON.parse(localStorage.getItem(VIEW_PREFS_KEY) || 'null');
+    } catch {
+        saved = null;
+    }
+    if (!saved || typeof saved !== 'object') return;
+    const sel = document.getElementById('queue-sort');
+    if (sel && [...sel.options].some((o) => o.value === saved.sort)) view.sort = saved.sort;
+    if (saved.sortDir === 'asc' || saved.sortDir === 'desc') view.sortDir = saved.sortDir;
+    if (Array.isArray(saved.kinds)) view.kinds = new Set(saved.kinds.filter((k) => KIND_ORDER.includes(k)));
+    if (Array.isArray(saved.chats)) view.chats = new Set(saved.chats.map(String));
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    view.sizeMin = num(saved.sizeMin);
+    view.sizeMax = num(saved.sizeMax);
+}
+
+function applyListChange() {
+    invalidateFilterCache();
+    renderRows();
+    const vp = document.getElementById('queue-viewport');
+    if (vp) vp.scrollTop = 0;
+}
+
+function syncSortDir() {
+    const sel = document.getElementById('queue-sort');
+    if (sel && sel.value !== view.sort) sel.value = view.sort;
+    const btn = document.getElementById('queue-sort-dir');
+    if (!btn) return;
+    const asc = view.sortDir === 'asc';
+    btn.dataset.dir = view.sortDir;
+    const label = asc
+        ? i18nT('queue.sort.ascending', 'Ascending')
+        : i18nT('queue.sort.descending', 'Descending');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    const icon = btn.querySelector('i');
+    if (icon) icon.className = asc ? 'ri-sort-asc' : 'ri-sort-desc';
+}
+
+const KIND_LABELS = {
+    photos: ['queue.filters.kind_photos', 'Photos', 'ri-image-line'],
+    videos: ['queue.filters.kind_videos', 'Videos', 'ri-video-line'],
+    files: ['queue.filters.kind_files', 'Documents', 'ri-file-line'],
+    audio: ['queue.filters.kind_audio', 'Audio', 'ri-music-line'],
+    voice: ['queue.filters.kind_voice', 'Voice', 'ri-mic-line'],
+    gifs: ['queue.filters.kind_gifs', 'GIFs', 'ri-file-gif-line'],
+    stickers: ['queue.filters.kind_stickers', 'Stickers', 'ri-emotion-line'],
+};
+
+function filterChip(attr, value, label, on, icon = '') {
+    return `<button type="button" ${attr}="${escapeHtml(value)}" aria-pressed="${on ? 'true' : 'false'}"
+        class="text-xs px-2.5 py-1 rounded-full border inline-flex items-center gap-1 max-w-[14rem] ${
+            on ? CHIP_ACTIVE_CLS.join(' ') : CHIP_IDLE_CLS.join(' ')
+        }">${icon ? `<i class="${icon}" aria-hidden="true"></i>` : ''}<span class="truncate">${escapeHtml(label)}</span></button>`;
+}
+
+let _chatChipsTag = '';
+function renderFilterPanel() {
+    const count = filterCount();
+    const badge = document.getElementById('queue-filter-count');
+    if (badge) {
+        badge.textContent = count ? String(count) : '';
+        badge.classList.toggle('hidden', !count);
+    }
+    const panel = document.getElementById('queue-filter-panel');
+    if (!panel || panel.classList.contains('hidden')) return;
+    const kinds = document.getElementById('queue-filter-kinds');
+    if (kinds) {
+        const html = KIND_ORDER.map((k) => {
+            const [key, fallback, icon] = KIND_LABELS[k];
+            return filterChip('data-filter-kind', k, i18nT(key, fallback), view.kinds.has(k), icon);
+        }).join('');
+        if (kinds.innerHTML !== html) kinds.innerHTML = html;
+    }
+    const chats = document.getElementById('queue-filter-chats');
+    if (chats) {
+        // Chats present in the queue, plus any still selected.
+        const names = new Map();
+        for (const j of store.values()) {
+            const id = String(j.groupId ?? '');
+            if (id && !names.has(id)) names.set(id, getGroupName(j.groupId, { fallback: j.groupName || id }) || id);
+        }
+        for (const id of view.chats) if (!names.has(id)) names.set(id, getGroupName(id, { fallback: id }) || id);
+        const list = [...names].sort((a, b) => a[1].localeCompare(b[1]));
+        const tag = `${list.map(([id, n]) => id + ':' + n).join('|')}#${[...view.chats].sort()}`;
+        if (tag !== _chatChipsTag) {
+            _chatChipsTag = tag;
+            chats.innerHTML = list.length
+                ? list.map(([id, n]) => filterChip('data-filter-chat', id, n, view.chats.has(id))).join('')
+                : `<span class="text-xs text-tg-textSecondary">${escapeHtml(i18nT('queue.filters.no_chats', 'No chats in the queue'))}</span>`;
+        }
+    }
+    const min = document.getElementById('queue-filter-size-min');
+    const max = document.getElementById('queue-filter-size-max');
+    if (min && document.activeElement !== min) min.value = view.sizeMin ?? '';
+    if (max && document.activeElement !== max) max.value = view.sizeMax ?? '';
+}
+
+function wireFilters() {
+    loadViewPrefs();
+    syncSortDir();
+    const toggle = document.getElementById('queue-filter-toggle');
+    const panel = document.getElementById('queue-filter-panel');
+    toggle?.addEventListener('click', () => {
+        const open = panel?.classList.toggle('hidden') === false;
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        _chatChipsTag = '';
+        renderFilterPanel();
+    });
+    panel?.addEventListener('click', (e) => {
+        const kind = e.target.closest('[data-filter-kind]');
+        const chat = e.target.closest('[data-filter-chat]');
+        if (kind) {
+            const k = kind.dataset.filterKind;
+            if (!view.kinds.delete(k)) view.kinds.add(k);
+        } else if (chat) {
+            const id = chat.dataset.filterChat;
+            if (!view.chats.delete(id)) view.chats.add(id);
+        } else if (e.target.closest('#queue-filter-clear')) {
+            view.kinds.clear();
+            view.chats.clear();
+            view.sizeMin = null;
+            view.sizeMax = null;
+            for (const id of ['queue-filter-size-min', 'queue-filter-size-max']) {
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            }
+        } else {
+            return;
+        }
+        saveViewPrefs();
+        renderFilterPanel();
+        applyListChange();
+    });
+    let sizeTimer = 0;
+    const readSize = (el) => {
+        const raw = String(el?.value ?? '').trim();
+        if (!raw) return null;
+        const n = Number(raw);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    for (const id of ['queue-filter-size-min', 'queue-filter-size-max']) {
+        document.getElementById(id)?.addEventListener('input', () => {
+            clearTimeout(sizeTimer);
+            sizeTimer = setTimeout(() => {
+                view.sizeMin = readSize(document.getElementById('queue-filter-size-min'));
+                view.sizeMax = readSize(document.getElementById('queue-filter-size-max'));
+                saveViewPrefs();
+                renderFilterPanel();
+                applyListChange();
+            }, 250);
+        });
+    }
+    renderFilterPanel();
 }
 
 let _toolbarWired = false;
@@ -2234,11 +2681,19 @@ function wireOnce() {
     });
     document.getElementById('queue-sort')?.addEventListener('change', (e) => {
         view.sort = e.target.value || 'addedAt';
-        invalidateFilterCache();
-        renderRows();
-        const vp = document.getElementById('queue-viewport');
-        if (vp) vp.scrollTop = 0;
+        // Download order reads first-to-start at the top.
+        if (view.sort === 'queue') view.sortDir = 'asc';
+        syncSortDir();
+        saveViewPrefs();
+        applyListChange();
     });
+    document.getElementById('queue-sort-dir')?.addEventListener('click', () => {
+        view.sortDir = view.sortDir === 'asc' ? 'desc' : 'asc';
+        syncSortDir();
+        saveViewPrefs();
+        applyListChange();
+    });
+    wireFilters();
     document
         .getElementById('queue-pause-all')
         ?.addEventListener('click', () => runGlobalAction('pause-all'));
@@ -2269,7 +2724,7 @@ function wireOnce() {
         const btn = ev.target.closest('[data-batch-action]');
         if (btn) {
             ev.preventDefault();
-            runBatchAction(btn.dataset.batchAction);
+            runBatchAction(btn.dataset.batchAction, btn.dataset.priority);
             return;
         }
         if (ev.target.closest('#queue-selection-clear')) {

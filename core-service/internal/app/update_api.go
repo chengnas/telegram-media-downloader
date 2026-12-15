@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/botnick/telegram-media-downloader/core-service/internal/sqliteuri"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/version"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
 )
@@ -409,8 +410,7 @@ func lockUpdateSnapshots(ctx context.Context, dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	lockURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(dir, ".update-snapshot-lock.sqlite"))}).String()
-	lockDB, err := sql.Open("sqlite", lockURL+"?_pragma=busy_timeout%2860000%29")
+	lockDB, err := sql.Open("sqlite", sqliteuri.File(filepath.Join(dir, ".update-snapshot-lock.sqlite"), url.Values{"_pragma": {"busy_timeout(60000)"}}))
 	if err != nil {
 		return nil, err
 	}
@@ -686,7 +686,7 @@ func verifyUpdateSnapshot(ctx context.Context, path string) error {
 	if _, err := os.Stat(path); err != nil {
 		return errors.New("snapshot file missing")
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	db, err := sql.Open("sqlite", sqliteuri.File(path, url.Values{"mode": {"ro"}}))
 	if err != nil {
 		return err
 	}

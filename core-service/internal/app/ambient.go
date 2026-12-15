@@ -16,10 +16,15 @@ func (a *App) startAmbient() {
 	a.clusterWake = make(chan struct{}, 1)
 	a.diskRotatorWake = make(chan struct{}, 1)
 	a.clusterSockets = &clusterSockets{app: a, sessions: make(map[*websocket.Conn]*clusterSocket)}
-	a.ambientWG.Add(13) // 11 upstream + daily snapshot + audit pruner
+	a.power.wake = make(chan struct{}, 1)
+	// 13 upstream (incl. power keeper and the 1s download-progress push)
+	// + daily snapshot + audit pruner.
+	a.ambientWG.Add(15)
+	go func() { defer a.ambientWG.Done(); a.runPowerKeeper(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runMonitorWatchdog(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runPushes(a.ctx, 3*time.Second, a.pushMonitorStatus) }()
 	go func() { defer a.ambientWG.Done(); a.runPushes(a.ctx, 30*time.Second, a.pushStats) }()
+	go func() { defer a.ambientWG.Done(); a.runPushes(a.ctx, time.Second, a.pushDownloadProgress) }()
 	go func() { defer a.ambientWG.Done(); a.runDailySnapshot(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runRescueSweeper(a.ctx) }()
 	go func() { defer a.ambientWG.Done(); a.runIntegritySweeper(a.ctx) }()

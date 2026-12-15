@@ -24,6 +24,7 @@ type monitorGroup struct {
 	suspended      bool
 	monitorAccount string
 	ownerPeerID    string
+	commentsOf     string
 	filters        map[string]any
 	trackEnabled   bool
 	trackMode      string
@@ -66,7 +67,7 @@ func newMonitorConfig(cfg map[string]any) *monitorConfig {
 		mg := &monitorGroup{
 			id: id, name: toString(g["name"]),
 			enabled: g["enabled"] == true, suspended: g["suspended"] == true,
-			monitorAccount: toString(g["monitorAccount"]), ownerPeerID: toString(g["ownerPeerId"]),
+			monitorAccount: toString(g["monitorAccount"]), ownerPeerID: toString(g["ownerPeerId"]), commentsOf: toString(g["commentsOf"]),
 		}
 		if filters, ok := g["filters"].(map[string]any); ok {
 			mg.filters = filters
@@ -213,6 +214,12 @@ func (a *App) monitorFilterSnapshot(ctx context.Context, mc *monitorConfig, acco
 	if engine.Origin(ctx) == "url" || engine.Origin(ctx) == "stories" {
 		return engine.Target{ID: group.id, Name: group.name}, true, nil
 	}
+	// A channel's posts are copied into its discussion group; when this
+	// group is that comments group, skip the copies so the channel's
+	// files are not downloaded twice.
+	if channel := commentsChannelID(group.commentsOf); channel != 0 && isAutomaticForward(message, channel) {
+		return engine.Target{}, false, nil
+	}
 	key := media.FilterKey()
 	if group.filters[key] == false || (key == "stickers" && group.filters[key] != true) {
 		return engine.Target{}, false, nil
@@ -305,4 +312,29 @@ func oversizedWith(dm map[string]any, exempt map[string]bool, key string, media 
 		limit = parseDiskSize(dm["maxImageSize"])
 	}
 	return limit > 0 && media.Identity.Size > limit
+}
+
+// commentsChannelID reads a marked channel id (-100…) or 0.
+func commentsChannelID(marked string) int64 {
+	id, err := strconv.ParseInt(marked, 10, 64)
+	if err != nil || id >= -1000000000000 {
+		return 0
+	}
+	return -1000000000000 - id
+}
+
+// isAutomaticForward reports the copy of a channel post that Telegram puts
+// in the channel's discussion group, so comments can be read under it. A
+// comments chat (#141) downloads the comments, not the posts again.
+func isAutomaticForward(message *tg.Message, channel int64) bool {
+	fwd, ok := message.GetFwdFrom()
+	if !ok || fwd.ChannelPost == 0 {
+		return false
+	}
+	from, ok := fwd.FromID.(*tg.PeerChannel)
+	if !ok || from.ChannelID != channel {
+		return false
+	}
+	saved, ok := fwd.SavedFromPeer.(*tg.PeerChannel)
+	return ok && saved.ChannelID == channel
 }

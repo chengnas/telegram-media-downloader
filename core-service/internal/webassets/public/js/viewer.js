@@ -9,6 +9,7 @@ import { ws } from './ws.js';
 import { renderTextInto, renderCodeInto, renderMarkdownInto, langFromExt } from './viewer-text.js';
 import { renderArchiveInto } from './viewer-archive.js';
 import { mountTgs } from './tgs.js';
+import { navigate } from './router.js';
 
 // ---- Seekbar feature flag — lazy, module-scoped --------------------------
 //
@@ -342,6 +343,64 @@ export function openMediaViewerForReview(files, index, opts = {}) {
     _reviewActions = Array.isArray(opts.actions) ? opts.actions : [];
     _reviewMetaRender = typeof opts.metaRender === 'function' ? opts.metaRender : null;
     openMediaViewer(Math.max(0, Math.min(index || 0, files.length - 1)));
+}
+
+// List mode (#144): prev / next walk a caller's list (the media of a
+// conversation) and, past either end, ask `onEdge(dir)` for more. It
+// resolves to the files just before (dir -1) or after (dir 1) the list, or
+// an empty array when there are no more. The gallery's type filter is
+// ignored and left as it was; the gallery reloads its own list because
+// `state.files` is no longer its array.
+let _listFiles = null;
+let _listOnEdge = null;
+let _listEdgeBusy = false;
+
+/**
+ *   files:        [{ id, fullPath, type, name, messageId?, groupId? }, ...]
+ *   index:        start index into `files`
+ *   opts.onEdge:  async (dir) => files[]  (optional)
+ */
+export function openMediaViewerList(files, index, opts = {}) {
+    if (!Array.isArray(files) || !files.length) return;
+    state.files = files;
+    _listFiles = files;
+    _listOnEdge = typeof opts.onEdge === 'function' ? opts.onEdge : null;
+    _listEdgeBusy = false;
+    openMediaViewer(Math.max(0, Math.min(index || 0, files.length - 1)));
+}
+
+function _inListMode() {
+    return _listFiles != null && state.files === _listFiles;
+}
+
+// Past the end of a list-mode list: fetch the neighbours and step onto the
+// first new one. Stale answers (viewer closed, list swapped) are dropped.
+async function _listStepPastEdge(dir) {
+    if (!_listOnEdge || _listEdgeBusy) return;
+    const list = _listFiles;
+    _listEdgeBusy = true;
+    let more = [];
+    try {
+        more = (await _listOnEdge(dir)) || [];
+    } catch (e) {
+        showToast(e?.data?.error || e?.message || i18nT('messages.load_failed', 'Could not load messages'), 'error');
+    } finally {
+        _listEdgeBusy = false;
+    }
+    if (list !== _listFiles || state.files !== list) return;
+    if (document.getElementById('media-modal')?.classList.contains('hidden')) return;
+    if (!more.length) return;
+    let at;
+    if (dir < 0) {
+        list.unshift(...more);
+        state.currentFileIndex += more.length;
+        at = more.length - 1;
+    } else {
+        at = list.length;
+        list.push(...more);
+    }
+    _stopSlideshow();
+    _crossfadeTransition(() => openMediaViewer(at));
 }
 
 // Render the review action toolbar + per-file meta into the modal. Pulls
@@ -837,6 +896,7 @@ export function openMediaViewer(index) {
     _setTypeChip(file);
 
     _syncPinButton(file);
+    _syncConversationButton(file);
 
     const wasHidden = modal.classList.contains('hidden');
     modal.classList.remove('hidden');
@@ -2682,9 +2742,63 @@ export function closeMediaViewer() {
     // the action toolbar by mistake.
     _reviewActions = null;
     _reviewMetaRender = null;
+    _listFiles = null;
+    _listOnEdge = null;
     document.getElementById('viewer-review-bar')?.classList.add('hidden');
     document.getElementById('viewer-review-actions')?.classList.add('hidden');
     document.getElementById('viewer-review-meta')?.classList.add('hidden');
+}
+
+// "Show in conversation" (#143): opens the archived message this file came
+// from. Only local files that know their message id; admin only, like the
+// conversation page itself. Per-chat gallery rows carry no groupId (the
+// open chat is the group); cross-chat rows do.
+function _syncConversationButton(file) {
+    let btn = document.getElementById('modal-conversation');
+    if (!btn) {
+        const pin = document.getElementById('modal-pin');
+        if (!pin?.parentElement) return;
+        const label = i18nT('viewer.show_in_conversation', 'Show in conversation');
+        btn = document.createElement('button');
+        btn.id = 'modal-conversation';
+        btn.type = 'button';
+        btn.dataset.adminOnly = '';
+        btn.className =
+            'hidden min-w-[44px] min-h-[40px] justify-center px-2.5 sm:px-4 py-1.5 sm:py-2 bg-tg-panel hover:bg-tg-hover rounded-lg text-xs sm:text-sm text-tg-text items-center font-medium transition';
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.dataset.i18nTitle = 'viewer.show_in_conversation';
+        btn.dataset.i18nAriaLabel = 'viewer.show_in_conversation';
+        btn.innerHTML = `<i class="ri-chat-quote-line sm:mr-1.5" aria-hidden="true"></i><span class="hidden sm:inline" data-i18n="viewer.show_in_conversation"></span>`;
+        btn.querySelector('span').textContent = label;
+        btn.addEventListener('click', () => {
+            const { gid, mid } = btn.dataset;
+            if (!gid || !mid) return;
+            closeMediaViewer();
+            navigate(`#/messages/${encodeURIComponent(gid)}?msg=${encodeURIComponent(mid)}`);
+        });
+        pin.parentElement.insertBefore(btn, pin);
+    }
+    const mid = Number(file?.messageId) || 0;
+    const gid = mid ? String(file.groupId || file.group_id || state.currentGroupId || '') : '';
+    const show = !!(mid && gid && !isPeerRow(file) && state.role === 'admin');
+    // A catalog row with no real message id (#144): shown disabled with
+    // the reason instead of vanishing, so the operator knows why.
+    const unlinked = !show && file?.messageLink === 'unlinked' && !isPeerRow(file) && state.role === 'admin';
+    const visible = show || unlinked;
+    btn.classList.toggle('hidden', !visible);
+    btn.classList.toggle('flex', visible);
+    btn.disabled = unlinked;
+    btn.classList.toggle('opacity-50', unlinked);
+    btn.classList.toggle('cursor-not-allowed', unlinked);
+    const label = unlinked
+        ? i18nT('viewer.not_linked', 'Not linked to a Telegram message')
+        : i18nT('viewer.show_in_conversation', 'Show in conversation');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.dataset.i18nTitle = btn.dataset.i18nAriaLabel = unlinked ? 'viewer.not_linked' : 'viewer.show_in_conversation';
+    btn.dataset.gid = show ? gid : '';
+    btn.dataset.mid = show ? String(mid) : '';
 }
 
 // Pin / unpin from the viewer's action bar — same endpoint + tile update
@@ -3009,6 +3123,16 @@ function _crossfadeTransition(callback) {
 }
 
 function navigateMedia(dir) {
+    if (_inListMode()) {
+        const next = state.currentFileIndex + dir;
+        if (next >= 0 && next < state.files.length) {
+            _stopSlideshow();
+            _crossfadeTransition(() => openMediaViewer(next));
+        } else if (_listOnEdge) {
+            _listStepPastEdge(dir);
+        }
+        return;
+    }
     const currentFilter = state.currentFilter || 'all';
     const visible =
         currentFilter === 'all' ? state.files : state.files.filter((f) => f.type === currentFilter);

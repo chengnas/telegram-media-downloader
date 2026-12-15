@@ -24,6 +24,7 @@ import {
 import { initReauthModal } from './reauth-modal.js';
 import { initShortcuts } from './shortcuts.js';
 import * as router from './router.js';
+import * as DashPrefs from './dashboard-prefs.js';
 import * as Nav from './nav.js';
 import { getGroup as getToolGroup } from './tools-catalog.js';
 import {
@@ -62,6 +63,7 @@ import {
     extendBottom,
     removeFileIndex,
 } from './gallery-virtual.js';
+import { initGalleryTileMenu } from './gallery-tile-menu.js';
 import {
     initI18n,
     setLang,
@@ -174,14 +176,62 @@ function openBackfillFor(groupId, limit) {
         .catch((e) => console.error('backfill sheet', e));
 }
 
-// Chat-only header actions (Backfill this chat) follow the open view.
-function _syncChatHeaderActions() {
-    const inChat = state.currentPage === 'viewer' && !!state.currentGroupId;
+// The chat the current page shows — its Media view (#/viewer/<id>) or its
+// Conversation view (#/messages/<id>); null on All Media and every other
+// page. Both views share the chat's header controls (#144).
+function _headerChatId(page = state.currentPage, params = state.currentRouteParams || {}) {
+    if (page === 'viewer') {
+        return !params.allMedia && state.currentGroupId != null ? String(state.currentGroupId) : null;
+    }
+    if (page === 'messages') return params.groupId != null ? String(params.groupId) : null;
+    return null;
+}
+
+// The sidebar highlights the chat whose Media or Conversation view (or
+// details / import page) is open; any other page clears it.
+function _sidebarChatId() {
+    const page = state.currentPage;
+    if (page === 'chat' || page === 'import') {
+        const id = state.currentRouteParams?.groupId;
+        return id != null ? String(id) : null;
+    }
+    return _headerChatId();
+}
+
+function _syncSidebarSelection() {
+    const id = _sidebarChatId();
+    document.querySelectorAll('#groups-list .chat-row[data-id]').forEach((row) => {
+        row.classList.toggle('is-selected', id != null && row.dataset.id === id);
+    });
+}
+
+// Chat header controls (avatar + name, settings, backfill, Media /
+// Conversation switch) follow the open chat, in either of its views.
+function _syncChatHeaderActions(page, params) {
+    const chatId = _headerChatId(page, params);
+    const inChat = chatId != null;
     document.body.classList.toggle('in-chat', inChat);
+    const view = (page || state.currentPage) === 'messages' ? 'conversation' : 'media';
+    const sw = document.getElementById('chat-view-switch');
+    if (sw) {
+        // Conversation is offered only for a chat whose messages are saved
+        // (DashPrefs.chatHasConversation); while it is open it stays, so
+        // there is always a way back to Media.
+        const both = inChat && (view === 'conversation' || DashPrefs.chatHasConversation(chatId));
+        sw.classList.toggle('is-off', !both);
+        sw.querySelectorAll('[data-chat-view]').forEach((b) => {
+            b.setAttribute('aria-pressed', b.dataset.chatView === view ? 'true' : 'false');
+        });
+    }
+    document.querySelectorAll('#header-overflow-menu [data-overflow^="chat-view-"]').forEach((row) => {
+        const both = sw ? !sw.classList.contains('is-off') : false;
+        row.classList.toggle('is-off', !both || row.dataset.overflow === `chat-view-${view}`);
+    });
     // Inside a chat the header's avatar + name open its details (admins).
     const head = document.getElementById('header-avatar')?.parentElement;
     if (!head) return;
     const on = inChat && state.role === 'admin';
+    const chatName = inChat ? getGroupName(chatId, { fallback: state.currentGroup || chatId }) : '';
     head.classList.toggle('chat-head-link', on);
     if (on) {
         head.setAttribute('role', 'button');
@@ -190,8 +240,8 @@ function _syncChatHeaderActions() {
             'aria-label',
             i18nTf(
                 'chat.details.open_for',
-                { name: state.currentGroup || '' },
-                `Chat settings: ${state.currentGroup || ''}`,
+                { name: chatName },
+                `Chat settings: ${chatName}`,
             ),
         );
     } else {
@@ -207,7 +257,8 @@ function _syncChatHeaderActions() {
 // index.html so the header markup itself stays as it is.
 function _setupChatDetailsEntry() {
     const open = () => {
-        if (state.currentGroupId) openGroupSettings(state.currentGroupId);
+        const id = _headerChatId();
+        if (id != null) openGroupSettings(id);
     };
     const label = i18nT('chat.details.open', 'Chat settings');
     const bf = document.getElementById('backfill-chat-btn');
@@ -236,35 +287,61 @@ function _setupChatDetailsEntry() {
             .querySelector('#header-overflow-menu [data-overflow="chat-details"]')
             ?.addEventListener('click', open);
     }
-    // Saved conversation (#126): the chat's archived text messages.
-    const openMessages = () => {
-        if (state.currentGroupId)
-            router.navigate(`#/messages/${encodeURIComponent(state.currentGroupId)}`);
+    // Media / Conversation switch (#126, #144): the same chat in its two
+    // views. Phones: two ⋮ menu rows (the one for the other view shows).
+    const goView = (view) => {
+        const id = _headerChatId();
+        if (id == null) return;
+        const enc = encodeURIComponent(id);
+        if (view === 'conversation') {
+            if (state.currentPage !== 'messages') router.navigate(`#/messages/${enc}`);
+        } else if (state.currentPage !== 'viewer') {
+            state.viewerPeerScope = null;
+            openGroup(id, getGroupName(id));
+        }
     };
-    const msgLabel = i18nT('chat.open_messages', 'Read saved messages');
-    if (bf && !document.getElementById('messages-chat-btn')) {
+    const views = [
+        ['media', 'ri-gallery-line', 'chat.view.media', 'Media', 'Open media view'],
+        ['conversation', 'ri-chat-history-line', 'chat.view.conversation', 'Conversation', 'Open conversation view'],
+    ];
+    if (bf && !document.getElementById('chat-view-switch')) {
+        const swLabel = i18nT('chat.view.switch', 'Show this chat as');
         bf.insertAdjacentHTML(
             'beforebegin',
-            `<button id="messages-chat-btn" type="button" data-admin-only data-chat-only
-                class="hidden sm:flex w-10 h-10 min-w-[44px] min-h-[44px] rounded-full hover:bg-tg-hover items-center justify-center"
-                data-i18n-aria-label="chat.open_messages" aria-label="${escapeHtml(msgLabel)}"
-                data-i18n-title="chat.open_messages" title="${escapeHtml(msgLabel)}">
-                <i class="ri-chat-history-line text-xl text-tg-textSecondary" aria-hidden="true"></i>
-            </button>`,
+            `<div id="chat-view-switch" class="chat-view-switch is-off" role="group" data-admin-only data-chat-only
+                data-i18n-aria-label="chat.view.switch" aria-label="${escapeHtml(swLabel)}">
+                ${views
+                    .map(
+                        ([v, icon, k, def]) => `<button type="button" data-chat-view="${v}" aria-pressed="false"
+                    data-i18n-title="${k}" title="${escapeHtml(i18nT(k, def))}">
+                    <i class="${icon}" aria-hidden="true"></i><span data-i18n="${k}">${escapeHtml(i18nT(k, def))}</span>
+                </button>`,
+                    )
+                    .join('')}
+            </div>`,
         );
-        document.getElementById('messages-chat-btn')?.addEventListener('click', openMessages);
+        document.getElementById('chat-view-switch')?.addEventListener('click', (e) => {
+            const b = e.target.closest?.('[data-chat-view]');
+            if (b) goView(b.dataset.chatView);
+        });
     }
-    if (row && !document.querySelector('[data-overflow="messages-chat"]')) {
+    if (row && !document.querySelector('[data-overflow="chat-view-media"]')) {
         row.insertAdjacentHTML(
             'beforebegin',
-            `<button type="button" data-overflow="messages-chat" data-admin-only data-chat-only role="menuitem">
-                <i class="ri-chat-history-line"></i>
-                <span class="vm-label" data-i18n="chat.open_messages">${escapeHtml(msgLabel)}</span>
+            views
+                .map(
+                    ([v, icon, k, , open]) => `<button type="button" data-overflow="chat-view-${v}" data-admin-only data-chat-only role="menuitem" class="is-off">
+                <i class="${icon}"></i>
+                <span class="vm-label" data-i18n="${k}_open">${escapeHtml(i18nT(`${k}_open`, open))}</span>
             </button>`,
+                )
+                .join(''),
         );
-        document
-            .querySelector('#header-overflow-menu [data-overflow="messages-chat"]')
-            ?.addEventListener('click', openMessages);
+        for (const [v] of views) {
+            document
+                .querySelector(`#header-overflow-menu [data-overflow="chat-view-${v}"]`)
+                ?.addEventListener('click', () => goView(v));
+        }
     }
     const head = document.getElementById('header-avatar')?.parentElement;
     if (head) {
@@ -356,6 +433,15 @@ async function init() {
         state.role = 'admin';
     }
     initFileToken();
+    // Dashboard prefs (#143: start page, chat view, custom sidebar
+    // folders, new-chat defaults). Fetched now so the start page is
+    // known by the time the router starts.
+    const dashPrefsReady = DashPrefs.loadDashboardPrefs();
+    DashPrefs.wireDashboardPrefs();
+    DashPrefs.onDashboardPrefsChange(() => {
+        // Only once the sidebar has its first list (no empty-state flash).
+        if (renderGroupsList._lastHtml != null) renderGroupsList();
+    });
     // Successful re-auth from the modal: refresh state.role + body
     // attribute so admin-only items become visible again WITHOUT a
     // page reload.
@@ -423,7 +509,7 @@ async function init() {
     window.openBackfillSheet = openBackfillFor;
     document
         .getElementById('backfill-chat-btn')
-        ?.addEventListener('click', () => openBackfillFor(state.currentGroupId));
+        ?.addEventListener('click', () => openBackfillFor(_headerChatId()));
     _setupChatDetailsEntry();
     _setupAccountWizardLinks();
     // Mini-player public surface — viewer.js can opt into the dock-on-
@@ -732,6 +818,22 @@ async function init() {
     // Wake-lock visibility refresh — browser auto-releases on tab hide,
     // re-acquire when the tab comes back if jobs are still in flight.
     WakeLock.attachVisibilityRefresh(() => state.activeJobsCount || 0);
+    // The server keeps the computer awake by itself (#135); the header cup
+    // shows while it does.
+    const showAwake = (st) => {
+        const pill = document.getElementById('power-awake-pill');
+        if (!pill || !st) return;
+        pill.classList.toggle('hidden', !st.active);
+        pill.classList.toggle('flex', !!st.active);
+        if (st.active) {
+            const reason = i18nT(`power.reason.${st.reasonCode}`, st.reason || '');
+            const label = i18nTf('header.awake_reason', { reason }, `Keeping the computer awake: ${reason}`);
+            pill.title = label;
+            pill.setAttribute('aria-label', label);
+        }
+    };
+    ws.on('power_status', showAwake);
+    if (state.role === 'admin') api.get('/api/power/status').then(showAwake).catch(() => {});
 
     // Groups feed the sidebar and the per-group route titles, so the first
     // route waits for them. Stats (footer counters; may scan the disk on a
@@ -795,6 +897,20 @@ async function init() {
     // hasn't visited the page yet. Queue is admin-only — guests never see
     // the page or the badge, so skip the snapshot fetch.
     if (isAdmin) initQueue();
+    // Empty hash (a plain visit to the dashboard) → the configured start
+    // page. A specific hash the user opened is never overridden.
+    if (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/') {
+        await Promise.race([dashPrefsReady, new Promise((r) => setTimeout(r, 2500))]);
+        const start = DashPrefs.startHash();
+        if (start && start !== '#/viewer') {
+            try {
+                history.replaceState(history.state, '', start);
+            } catch {
+                /* ignore */
+            }
+        }
+    }
+    router.setAfterNavigate(DashPrefs.rememberRoute);
     router.start();
     initMaintenanceTabs();
     // Warm the lazily-loaded page modules once the first route is up, so
@@ -1058,12 +1174,10 @@ function renderPage(page, params = {}) {
     document.body.dataset.page = page;
     const viewModeControl = document.getElementById('header-view-mode-control');
     if (viewModeControl) viewModeControl.style.display = page === 'viewer' ? '' : 'none';
-    document.querySelectorAll('#header-overflow-menu [data-vm], #header-overflow-menu [data-view-mode-only]').forEach((el) => {
-        el.style.display = page === 'viewer' ? '' : 'none';
-    });
-    _syncChatHeaderActions();
+    _syncChatHeaderActions(page, params);
     updateSelectionBar();
     state.currentRouteParams = params;
+    _syncSidebarSelection();
 
     // The nav place (Library / Chats / Queue / Settings) the page belongs
     // to — js/nav.js. Callers may override it (e.g. `#/engine`).
@@ -1315,6 +1429,12 @@ function renderPage(page, params = {}) {
         import('./maintenance-recovery.js')
             .then((m) => m.init())
             .catch((e) => console.error('maintenance-recovery', e));
+        import('./maintenance-names.js')
+            .then((m) => m.init())
+            .catch((e) => console.error('maintenance-names', e));
+        import('./maintenance-relink.js')
+            .then((m) => m.init())
+            .catch((e) => console.error('maintenance-relink', e));
     } else if (page === 'maintenance-updates') {
         _setPageText('title', 'update.history.title', 'Update history');
         _setPageText(
@@ -1475,11 +1595,13 @@ async function loadGroups() {
 
 // Section config for the categorized sidebar. Order = render order.
 const _SIDEBAR_SECTIONS = [
-    { key: 'channel', icon: 'ri-megaphone-line', label: 'Channels' },
-    { key: 'group', icon: 'ri-group-line', label: 'Groups' },
-    { key: 'user', icon: 'ri-user-line', label: 'DMs' },
-    { key: 'bot', icon: 'ri-robot-2-line', label: 'Bots' },
-    { key: 'folder', icon: 'ri-folder-3-line', label: 'Folders' },
+    { key: 'channel', icon: 'ri-megaphone-line', label: 'Channels', labelKey: 'sidebar.section.channel' },
+    { key: 'group', icon: 'ri-group-line', label: 'Groups', labelKey: 'sidebar.section.group' },
+    { key: 'user', icon: 'ri-user-line', label: 'DMs', labelKey: 'sidebar.section.user' },
+    { key: 'bot', icon: 'ri-robot-2-line', label: 'Bots', labelKey: 'sidebar.section.bot' },
+    // Chats that only have downloaded files (no config entry). Labelled
+    // "Other" so it isn't confused with the custom folders (#143).
+    { key: 'folder', icon: 'ri-folder-3-line', label: 'Other', labelKey: 'sidebar.section.folder' },
 ];
 
 function _classifyGroupType(g) {
@@ -1554,7 +1676,7 @@ function _buildGroupRow(g) {
         avatarRing: ring,
         avatarDot: ring ? 'monitor' : null,
         time: g.lastDownloadAt ? formatRelativeTime(g.lastDownloadAt) : '',
-        selected: state.currentGroupId === id,
+        selected: _sidebarChatId() === id,
         statusPill: sidebarPill,
         cog: !isForeign && state.role === 'admin',
         monitorEnabled,
@@ -1567,10 +1689,10 @@ function _renderSectionHeader(sec, monitored, total, collapsed) {
     const chevron = collapsed ? 'ri-arrow-right-s-line' : 'ri-arrow-down-s-line';
     const countLabel = `${monitored}/${total}`;
     return `<button type="button" class="sidebar-section-header w-full px-3 py-1.5 text-[11px] text-tg-textSecondary uppercase tracking-wide flex items-center gap-1.5 hover:bg-tg-hover/40 transition-colors select-none"
-                    data-section="${sec.key}" aria-expanded="${!collapsed}">
+                    data-section="${escapeHtml(sec.key)}" aria-expanded="${!collapsed}">
         <i class="${chevron} text-sm transition-transform sidebar-section-chevron"></i>
         <i class="${sec.icon} text-sm"></i>
-        <span class="flex-1 text-left">${sec.label}</span>
+        <span class="flex-1 text-left truncate">${escapeHtml(sec.labelKey ? i18nT(sec.labelKey, sec.label) : sec.label)}</span>
         <span class="text-[10px] font-mono tabular-nums ${monitored > 0 ? 'text-tg-green' : ''}">${countLabel}</span>
     </button>`;
 }
@@ -1604,6 +1726,12 @@ function _wireGroupsListDelegation(list) {
         // page fetch so pagination keeps the filter). Own group → null,
         // so the per-group view honours the chip's scope.
         state.viewerPeerScope = row.dataset.peerId || null;
+        // Saved-messages chats can open as a conversation (#143: global
+        // dashboard.chatView, per-chat defaultView).
+        if (!state.viewerPeerScope && DashPrefs.chatOpenView(id) === 'conversation') {
+            navigateTo(`messages/${encodeURIComponent(String(id))}`);
+            return;
+        }
         openGroup(id, getGroupName(id));
     };
     list.addEventListener('click', async (ev) => {
@@ -1693,6 +1821,9 @@ function _wireGroupsListDelegation(list) {
 function renderGroupsList() {
     const list = document.getElementById('groups-list');
     if (!list) return;
+    // A chat's saved-messages setting may have changed: re-check whether
+    // the header offers its Conversation view.
+    _syncChatHeaderActions();
 
     const map = new Map();
     state.groups.forEach((g) => {
@@ -1744,15 +1875,31 @@ function renderGroupsList() {
     renderGroupsList._needsResolve = false;
     renderGroupsList._unresolvedIds = new Set();
 
+    // Custom folders (#143, config.dashboard.folders) — rendered above the
+    // type sections; a chat may be in several of them.
+    const customFolders = DashPrefs.getFolders();
+    const folderedIds = new Set();
+    for (const f of customFolders) for (const c of f.chats) folderedIds.add(c);
+    const hideFoldered = DashPrefs.hideFolderedChats();
+
     // Classify into sections
     const buckets = {};
     for (const sec of _SIDEBAR_SECTIONS) buckets[sec.key] = [];
     for (const g of allGroups) {
         const cat = _classifyGroupType(g);
         g._sectionType = cat;
+        if (hideFoldered && folderedIds.has(String(g.downloadId || g.id))) continue;
         if (!buckets[cat]) buckets[cat] = [];
         buckets[cat].push(g);
     }
+    const byId = new Map();
+    for (const g of allGroups) {
+        if (!g.peerId) byId.set(String(g.downloadId || g.id), g);
+    }
+    const customSections = customFolders.map((f) => ({
+        sec: { key: `custom:${f.id}`, icon: 'ri-folder-user-line', label: f.name },
+        items: f.chats.map((c) => byId.get(c)).filter(Boolean),
+    }));
 
     // Sort within each section: monitored first, then by totalFiles desc.
     // Build the id → config map once per render: the old _monitorScore
@@ -1765,20 +1912,22 @@ function renderGroupsList() {
         if (cfg.suspended || isBlockedAccess(accessFor(cfg.id, cfg))) return 3;
         return cfg.enabled !== false ? 0 : 1;
     };
-    for (const key of Object.keys(buckets)) {
-        buckets[key].sort(
-            (a, b) =>
-                _monitorScore(a) - _monitorScore(b) || (b.totalFiles || 0) - (a.totalFiles || 0),
-        );
-    }
+    const _bySidebarOrder = (a, b) =>
+        _monitorScore(a) - _monitorScore(b) || (b.totalFiles || 0) - (a.totalFiles || 0);
+    for (const key of Object.keys(buckets)) buckets[key].sort(_bySidebarOrder);
+    for (const cs of customSections) cs.items.sort(_bySidebarOrder);
 
     const _isCollapsed = _isSidebarSectionCollapsed;
 
     // Build HTML section by section
     const parts = [];
-    for (const sec of _SIDEBAR_SECTIONS) {
-        const items = buckets[sec.key];
-        if (!items || items.length === 0) continue;
+    const sections = [
+        ...customSections,
+        ..._SIDEBAR_SECTIONS.map((sec) => ({ sec, items: buckets[sec.key] })),
+    ];
+    for (const { sec, items } of sections) {
+        // Custom folders always show (even empty) so they can be found.
+        if (!items || (items.length === 0 && !sec.key.startsWith('custom:'))) continue;
         const monitored = items.filter((g) => _monitorScore(g) === 0).length;
         const collapsed = _isCollapsed(sec.key);
         parts.push(_renderSectionHeader(sec, monitored, items.length, collapsed));
@@ -2618,6 +2767,9 @@ function _galleryTileHtml(file, originalIndex) {
        <i class="${pinIcon}"></i>
    </button>`
             : '';
+    // ⋮ action menu (#144) — the touch way in; right-click on desktop.
+    const tileMenuLabel = escapeHtml(i18nT('header.more', 'More actions'));
+    const tileMenuBtn = `<button type="button" class="tile-more" data-tile-menu aria-haspopup="menu" title="${tileMenuLabel}" aria-label="${tileMenuLabel}"><i class="ri-more-2-fill" aria-hidden="true"></i></button>`;
     return `
             <div class="media-item relative ${selectedCls} ${pinnedCls}${isPeerTile ? ' is-peer-tile' : ''}" data-index="${originalIndex}" data-path="${escapeHtml(file.fullPath)}"${file.id != null ? ` data-id="${file.id}"` : ''}${isPeerTile ? ` data-peer-id="${escapeHtml(file.peer_id)}"` : ''} tabindex="0">
 <div class="tile-thumb relative w-full h-full overflow-hidden">
@@ -2626,6 +2778,7 @@ function _galleryTileHtml(file, originalIndex) {
     ${peerBadgeOverlay}
 </div>
 ${pinChip}
+${tileMenuBtn}
 <div class="tile-text">
     <div class="tile-name" title="${escapeHtml(file.name || '')}">${escapeHtml(file.name || '')}</div>
     <div class="tile-sub">${escapeHtml(groupLine)}${peerSubInline}</div>
@@ -2834,6 +2987,7 @@ async function _stickerTileFallback(img) {
 function _wireMediaGridDelegation(grid) {
     if (_gridDelegated) return;
     _gridDelegated = true;
+    initGalleryTileMenu(grid);
     // Delegated `load` / `error` listeners replace the per-`<img>` inline
     // handlers we used to render. Native events bubble, so capture-phase
     // delegation here catches every tile's image fade-in without baking

@@ -381,14 +381,29 @@ playback of HEVC downloads and GPU seekbar previews with VA-API in 3.5.2.
 Thanks to **[@sampotter123](https://github.com/sampotter123)** for asking
 for QR-code sign-in (3.6.0), for the careful diagnosis of the chat-list
 failure fixed in 3.7.1, and for archive locations (3.8.0), forum-topic
-folders (3.9.0), the message archive (3.10.0) and importing an
-existing collection (3.11.0).
+folders (3.9.0), the message archive (3.10.0), importing an
+existing collection (3.11.0), chat names, folder names and keeping the
+computer awake (3.14.0), the diagnosis of the frozen Queue page fixed in
+3.14.1, download order, priorities and queue filters (3.15.0), and the Windows
+notification-area icon and startup settings file (3.16.0), the Windows
+data-folder fix (3.18.0) and the dashboard start page, chat folders, new-chat
+defaults and conversation navigation (3.19.0), and consistent chat headers,
+media navigation from conversations and message links (3.20.0), and the
+Queue toolbar flicker report (3.20.1). Thanks to
+[@Eternal998](https://github.com/Eternal998) for downloading from channel comments (3.17.0), and to [@M2MTek](https://github.com/M2MTek)
+for automatic backfill retries (3.18.0).
+
+Thanks to **[@M2MTek](https://github.com/M2MTek)** for asking for copied
+forum topics when forwarding (3.13.0).
 
 Thanks to **[@chengnas](https://github.com/chengnas)** for the Simplified
 Chinese translation of the dashboard in 3.7.1, and for reporting that the
 maximum video size was not enforced (fixed in 3.11.1) and that the
 queue's cancel dialog had two identical buttons (fixed in 3.11.2), and for
 contributing per-chat exceptions to the size limits (3.12.0).
+
+Thanks to **[@vibe-coder-swaroop](https://github.com/vibe-coder-swaroop)** for
+fixing Google Drive backups that deleted good uploads (3.14.2).
 
 ## License
 

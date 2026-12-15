@@ -164,13 +164,18 @@ func TestClusterEmptyResetNotifiesDashboard(t *testing.T) {
 	if _, _, err = a.syncCluster(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case e := <-client.Events():
-		if e.Type != "peer_catalog_update" {
-			t.Fatal(e.Type)
+	// Ambient pushes (power_status, stats, …) share the hub; skip them
+	// and wait for the catalog notification itself.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case e := <-client.Events():
+			if e.Type == "peer_catalog_update" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("empty reset removed rows without notifying dashboard")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("empty reset removed rows without notifying dashboard")
 	}
 }
 

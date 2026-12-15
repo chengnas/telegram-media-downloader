@@ -331,6 +331,13 @@
 
                 <div class="flex items-center gap-0.5 sm:gap-1 shrink-0">
                     <!-- Always visible: engine pill + notify bell + select-mode. -->
+                    <!-- Shown while the server keeps the computer awake (#135). -->
+                    <a id="power-awake-pill" href="#/settings/card-download" data-admin-only
+                        class="hidden w-10 h-10 min-w-[44px] min-h-[44px] rounded-full hover:bg-tg-hover items-center justify-center"
+                        data-i18n-title="header.awake" title="Keeping the computer awake"
+                        data-i18n-aria-label="header.awake" aria-label="Keeping the computer awake">
+                        <i class="ri-cup-line text-xl text-tg-green" aria-hidden="true"></i>
+                    </a>
                     <a id="engine-status-pill" href="#/settings/engine" data-admin-only
                         class="engine-status-pill"
                         data-i18n-aria-label="header.engine" aria-label="Engine status">
@@ -389,8 +396,10 @@
                         <i class="ri-checkbox-multiple-line text-xl text-tg-textSecondary" aria-hidden="true"></i>
                     </button>
 
-                    <!-- Backfill this chat — only while a chat's gallery is open
-                         (body.in-chat). Phones: in the ⋮ menu below. -->
+                    <!-- Chat controls — settings, Media / Conversation switch,
+                         backfill (the first two added by app.js). Shown while
+                         a chat is open in either view (body.in-chat, #144).
+                         Phones: in the ⋮ menu below. -->
                     <button id="backfill-chat-btn" type="button" data-admin-only data-chat-only
                         class="hidden sm:flex w-10 h-10 min-w-[44px] min-h-[44px] rounded-full hover:bg-tg-hover items-center justify-center"
                         data-i18n-aria-label="backfill.sheet.header_btn" aria-label="Backfill older messages of this chat"
@@ -413,31 +422,6 @@
                         data-i18n-title="header.stories" title="Download Telegram Stories">
                         <i class="ri-camera-line text-xl text-tg-textSecondary" aria-hidden="true"></i>
                     </button>
-                    <div id="header-view-mode-control" class="relative hidden sm:block">
-                        <button id="view-mode-btn" type="button"
-                            class="w-10 h-10 min-w-[44px] min-h-[44px] rounded-full hover:bg-tg-hover flex items-center justify-center"
-                            aria-haspopup="menu" aria-expanded="false"
-                            data-i18n-aria-label="header.view_mode" aria-label="Change view mode">
-                            <i class="ri-layout-grid-line text-xl text-tg-textSecondary" aria-hidden="true"></i>
-                        </button>
-                        <div id="view-mode-menu" class="view-mode-menu" role="menu">
-                            <button type="button" data-vm="grid" role="menuitemradio">
-                                <i class="ri-layout-grid-line"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.grid">Grid</span>
-                                <i class="ri-check-line vm-check"></i>
-                            </button>
-                            <button type="button" data-vm="compact" role="menuitemradio">
-                                <i class="ri-grid-line"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.compact">Compact</span>
-                                <i class="ri-check-line vm-check"></i>
-                            </button>
-                            <button type="button" data-vm="list" role="menuitemradio">
-                                <i class="ri-list-check-2"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.list">List</span>
-                                <i class="ri-check-line vm-check"></i>
-                            </button>
-                        </div>
-                    </div>
                     <div class="hidden sm:flex items-center gap-1" role="group" data-i18n-aria-label="header.monitor_actions" aria-label="Engine controls">
                         <button id="monitor-start-btn" type="button" class="hidden w-10 h-10 min-w-[44px] min-h-[44px] rounded-full hover:bg-tg-hover items-center justify-center text-tg-green focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-tg-green" data-monitor-action="start" data-admin-only data-i18n-title="header.monitor_start" title="Start engine" aria-label="Start engine">
                             <i class="ri-play-line text-xl" aria-hidden="true"></i>
@@ -451,7 +435,7 @@
                     </div>
 
                     <!-- Mobile-only overflow ⋮ menu — hosts paste-link / stories
-                         / view-mode-{grid,compact,list} / monitor quick actions. Each entry
+                         / chat controls / monitor quick actions. Each entry
                          delegates to the desktop button via .click() so the
                          business logic lives in one place. -->
                     <div class="relative sm:hidden">
@@ -474,20 +458,6 @@
                                 <i class="ri-history-line"></i>
                                 <span class="vm-label" data-i18n="backfill.sheet.menu_item">Backfill this chat</span>
                             </button>
-                            <div class="border-t border-tg-border my-1" data-view-mode-only></div>
-                            <button type="button" data-overflow="vm-grid" role="menuitem">
-                                <i class="ri-layout-grid-line"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.grid">Grid</span>
-                            </button>
-                            <button type="button" data-overflow="vm-compact" role="menuitem">
-                                <i class="ri-grid-line"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.compact">Compact</span>
-                            </button>
-                            <button type="button" data-overflow="vm-list" role="menuitem">
-                                <i class="ri-list-check-2"></i>
-                                <span class="vm-label" data-i18n="header.view_mode.list">List</span>
-                            </button>
-                            <div class="border-t border-tg-border my-1" data-view-mode-only></div>
                             <button type="button" data-overflow="monitor-start" data-monitor-action="start" data-admin-only role="menuitem" class="hidden">
                                 <i class="ri-play-line"></i>
                                 <span class="vm-label" data-i18n="header.monitor_start">Start engine</span>
@@ -554,6 +524,34 @@
                         <span id="gallery-filter-label" class="gallery-filter-label">Filter</span>
                         <span id="gallery-filter-dot" class="gallery-filter-dot hidden" aria-hidden="true"></span>
                     </button>
+                    <!-- Layout (Grid / Compact / List) — media view only, so it
+                         lives here, not in the header (#144). -->
+                    <div id="header-view-mode-control" class="gallery-layout-control">
+                        <button id="view-mode-btn" type="button"
+                            class="gallery-filter-btn"
+                            aria-haspopup="menu" aria-expanded="false"
+                            data-i18n-title="header.view_mode" title="Change view mode"
+                            data-i18n-aria-label="header.view_mode" aria-label="Change view mode">
+                            <i class="ri-layout-grid-line text-xl text-tg-textSecondary" aria-hidden="true"></i>
+                        </button>
+                        <div id="view-mode-menu" class="view-mode-menu" role="menu">
+                            <button type="button" data-vm="grid" role="menuitemradio" data-i18n-title="header.view_mode.grid" title="Grid">
+                                <i class="ri-layout-grid-line"></i>
+                                <span class="vm-label" data-i18n="header.view_mode.grid">Grid</span>
+                                <i class="ri-check-line vm-check"></i>
+                            </button>
+                            <button type="button" data-vm="compact" role="menuitemradio" data-i18n-title="header.view_mode.compact" title="Compact">
+                                <i class="ri-grid-line"></i>
+                                <span class="vm-label" data-i18n="header.view_mode.compact">Compact</span>
+                                <i class="ri-check-line vm-check"></i>
+                            </button>
+                            <button type="button" data-vm="list" role="menuitemradio" data-i18n-title="header.view_mode.list" title="List">
+                                <i class="ri-list-check-2"></i>
+                                <span class="vm-label" data-i18n="header.view_mode.list">List</span>
+                                <i class="ri-check-line vm-check"></i>
+                            </button>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -769,6 +767,10 @@
                             <i class="ri-download-line" aria-hidden="true"></i>
                             <span data-i18n="settings.download">Download</span>
                         </button>
+                        <button type="button" role="tab" data-admin-only class="settings-chip" data-chip="card-dashboard" aria-selected="false">
+                            <i class="ri-layout-left-line" aria-hidden="true"></i>
+                            <span data-i18n="settings.dashboard.title">Dashboard</span>
+                        </button>
                         <button type="button" role="tab" class="settings-chip" data-chip="card-appearance" aria-selected="false">
                             <i class="ri-palette-line" aria-hidden="true"></i>
                             <span data-i18n="settings.appearance">Appearance</span>
@@ -977,6 +979,11 @@
                                         <label for="setting-adv-backpressure-wait" class="text-tg-text text-xs block mb-1" data-i18n="settings.advanced.backpressure_wait">Backpressure timeout (ms)</label>
                                         <input id="setting-adv-backpressure-wait" type="number" min="5000" max="3600000" step="1000" class="tg-input w-full text-sm" placeholder="300000">
                                         <p class="text-[10px] text-tg-textSecondary mt-1" data-i18n="settings.advanced.backpressure_wait_help">Abort backfill if queue stays full this long.</p>
+                                    </div>
+                                    <div>
+                                        <label for="setting-adv-history-retries" class="text-tg-text text-xs block mb-1" data-i18n="settings.advanced.history_retries">Automatic backfill retries</label>
+                                        <input id="setting-adv-history-retries" type="number" min="0" max="1000" class="tg-input w-full text-sm" placeholder="5">
+                                        <p class="text-[10px] text-tg-textSecondary mt-1" data-i18n="settings.advanced.history_retries_help">A backfill that stops on an error starts again from where it stopped, after 1, 2, 4, 8, then 15 minutes. This many failures in a row without progress end it. 0 turns it off.</p>
                                     </div>
                                     <div>
                                         <label for="setting-adv-short-break" class="text-tg-text text-xs block mb-1" data-i18n="settings.advanced.short_break">Short break every N msgs</label>
@@ -1210,6 +1217,36 @@
                                 </select>
                                 <p class="text-xs text-tg-textSecondary mt-1" data-i18n="settings.download.layout_help">Where files from forum topics are saved, for example Group/Topic/images. Chats without topics always use Chat / type. Each chat can override this in its settings. Files already downloaded stay where they are.</p>
                             </div>
+                            <div>
+                                <label for="setting-prevent-sleep" class="block text-tg-text text-sm mb-1" data-i18n="settings.download.prevent_sleep">Keep the computer awake</label>
+                                <select id="setting-prevent-sleep" class="tg-input w-full text-sm">
+                                    <option value="off" data-i18n="settings.download.prevent_sleep.off">Off (normal sleep settings)</option>
+                                    <option value="jobs" data-i18n="settings.download.prevent_sleep.jobs">While downloads and other jobs run</option>
+                                    <option value="always" data-i18n="settings.download.prevent_sleep.always">While the server runs</option>
+                                </select>
+                                <p class="text-xs text-tg-textSecondary mt-1" data-i18n="settings.download.prevent_sleep_help">The server stops the computer from going to sleep by itself, so the dashboard can be closed. The screen can still turn off. Works on Windows, macOS and Linux with systemd; in Docker, set this on the host.</p>
+                                <p id="setting-prevent-sleep-status" class="text-xs mt-1 hidden"></p>
+                            </div>
+                            <div>
+                                <label for="setting-schedule-policy" class="block text-tg-text text-sm mb-1" data-i18n="settings.download.schedule">Download order</label>
+                                <select id="setting-schedule-policy" class="tg-input w-full text-sm">
+                                    <option value="order" data-i18n="settings.download.schedule.order">Queue order (default)</option>
+                                    <option value="smallest" data-i18n="settings.download.schedule.smallest">Smallest files first</option>
+                                    <option value="largest" data-i18n="settings.download.schedule.largest">Largest files first</option>
+                                    <option value="threshold" data-i18n="settings.download.schedule.threshold">Files below a size first</option>
+                                </select>
+                                <div class="flex flex-wrap gap-3 mt-2">
+                                    <label id="setting-schedule-threshold-wrap" class="text-xs text-tg-textSecondary">
+                                        <span data-i18n="settings.download.schedule.threshold_mb">Size limit (MB)</span>
+                                        <input id="setting-schedule-threshold" type="number" min="1" max="1048576" step="any" class="tg-input w-28 text-sm mt-1 block">
+                                    </label>
+                                    <label id="setting-schedule-maxwait-wrap" class="text-xs text-tg-textSecondary">
+                                        <span data-i18n="settings.download.schedule.max_wait">Never wait longer than (minutes)</span>
+                                        <input id="setting-schedule-maxwait" type="number" min="0" max="10080" step="1" class="tg-input w-28 text-sm mt-1 block">
+                                    </label>
+                                </div>
+                                <p class="text-xs text-tg-textSecondary mt-1" data-i18n="settings.download.schedule_help">Which queued file starts next. Self-destructing media always goes first, then files marked high priority on the Queue page, then live messages, then history backfills, then files marked low priority. The size orders apply inside each of these groups. A file that has waited longer than the limit goes first, so small files cannot hold a large one back for ever (0 = no limit). Changes apply to files already queued; running downloads continue.</p>
+                            </div>
                             <!-- Download folder field retired in v2.9: it
                                  was read-only and changing it required CLI
                                  anyway, so it leaked information without
@@ -1342,6 +1379,67 @@
                          first-run; rare revisitors never used them. The
                          applyPreset(slug) function remains in settings.js for
                          programmatic callers, but no UI surface invokes it. -->
+                    </section>
+
+                    <!-- Dashboard behaviour (#143, js/dashboard-prefs.js): start page,
+                         how chats open, custom sidebar folders and the
+                         defaults a newly added chat gets. Saved straight to
+                         config.dashboard / config.newChatDefaults (ids are
+                         not setting-* so the page autosave leaves them alone). -->
+                    <section id="settings-dashboard" role="tabpanel" data-admin-only class="settings-section space-y-4 mb-6">
+                    <div id="settings-card-dashboard" data-settings-section="card-dashboard" class="bg-tg-panel rounded-xl p-4 mb-4 scroll-mt-24" data-admin-only>
+                        <h3 class="text-tg-text font-medium mb-4 flex items-center gap-2">
+                            <i class="ri-layout-left-line text-tg-blue" aria-hidden="true"></i>
+                            <span data-i18n="settings.dashboard.title">Dashboard</span>
+                        </h3>
+                        <label for="dash-start-page" class="text-tg-text text-sm block mb-2" data-i18n="settings.dashboard.start_page">Open on start</label>
+                        <select id="dash-start-page" class="tg-input w-full text-sm mb-1">
+                            <option value="viewer" data-i18n="settings.dashboard.start_viewer">All media</option>
+                            <option value="groups" data-i18n="settings.dashboard.start_groups">Chats</option>
+                            <option value="queue" data-i18n="settings.dashboard.start_queue">Queue</option>
+                            <option value="last" data-i18n="settings.dashboard.start_last">Last opened page</option>
+                        </select>
+                        <p class="text-xs text-tg-textSecondary mb-4" data-i18n="settings.dashboard.start_page_help">Used when you open the dashboard address without a page. Guests always start on All media.</p>
+                        <label for="dash-chat-view" class="text-tg-text text-sm block mb-2" data-i18n="settings.dashboard.chat_view">Open chats in</label>
+                        <select id="dash-chat-view" class="tg-input w-full text-sm mb-1">
+                            <option value="media" data-i18n="settings.dashboard.chat_view_media">Media</option>
+                            <option value="conversation" data-i18n="settings.dashboard.chat_view_conversation">Conversation</option>
+                        </select>
+                        <p class="text-xs text-tg-textSecondary" data-i18n="settings.dashboard.chat_view_help">Conversation is used only for chats with “Save all messages” on. Each chat can override this on its page.</p>
+                    </div>
+
+                    <div id="settings-card-chat-folders" data-settings-section="card-chat-folders" class="bg-tg-panel rounded-xl p-4 mb-4 scroll-mt-24" data-admin-only>
+                        <h3 class="text-tg-text font-medium mb-2 flex items-center gap-2">
+                            <i class="ri-folder-user-line text-tg-blue" aria-hidden="true"></i>
+                            <span data-i18n="settings.dashboard.folders_title">Chat folders</span>
+                        </h3>
+                        <p class="text-xs text-tg-textSecondary mb-3" data-i18n="settings.dashboard.folders_help">Your own groups of chats, shown at the top of the sidebar. Add chats to a folder from the chat's page.</p>
+                        <div id="dash-folders-list" class="space-y-2 mb-3"></div>
+                        <button type="button" id="dash-folder-add" class="tg-btn-secondary text-sm px-3 py-2 rounded-lg inline-flex items-center gap-2">
+                            <i class="ri-add-line" aria-hidden="true"></i><span data-i18n="settings.dashboard.folder_add">New folder</span>
+                        </button>
+                        <label class="cd-topic-option mt-3"><input id="dash-hide-foldered" type="checkbox" class="cd-checkbox-input"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="settings.dashboard.hide_foldered">Hide foldered chats from the type sections</span></label>
+                    </div>
+
+                    <div id="settings-card-new-chat-defaults" data-settings-section="card-new-chat-defaults" class="bg-tg-panel rounded-xl p-4 mb-4 scroll-mt-24" data-admin-only>
+                        <h3 class="text-tg-text font-medium mb-2 flex items-center gap-2">
+                            <i class="ri-chat-new-line text-tg-blue" aria-hidden="true"></i>
+                            <span data-i18n="settings.dashboard.new_chat_title">Defaults for new chats</span>
+                        </h3>
+                        <p class="text-xs text-tg-textSecondary mb-3" data-i18n="settings.dashboard.new_chat_help">Applies to chats added from now on; existing chats keep their settings.</p>
+                        <div class="cd-topic-list mb-3" role="group">
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="photos"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.photos">Photos</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="videos"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.videos">Videos</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="files"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.files">Files / Documents</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="audio"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.audio">Audio / Music</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="voice"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.voice">Voice Messages</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="gifs"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.gifs">GIFs</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="stickers"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.stickers">Stickers</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="links"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.links">Links</span></label>
+                            <label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-new-chat-filter="urls"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="group.filter.urls">URLs in Text</span></label>
+                        </div>
+                        <label class="cd-topic-option"><input id="dash-new-archive" type="checkbox" class="cd-checkbox-input"><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name" data-i18n="chat.archive_messages.label">Save all messages</span></label>
+                    </div>
                     </section>
 
                     <section id="settings-appearance" role="tabpanel" class="settings-section space-y-4 mb-6">
@@ -1769,14 +1867,35 @@
                                     data-i18n-aria-label="queue.search_placeholder" aria-label="Search filename or group…">
                             </div>
                             <div id="queue-sort-inline" class="shrink-0">
+                            <div id="queue-sort-group" class="flex items-center gap-1">
                             <select id="queue-sort" class="tg-input text-sm w-auto queue-sort-select"
                                 data-i18n-aria-label="queue.sort.label" aria-label="Sort by">
+                                <option value="queue" data-i18n="queue.sort.queue">Download order</option>
                                 <option value="addedAt" data-i18n="queue.sort.added">Added time</option>
                                 <option value="size" data-i18n="queue.sort.size">Size</option>
+                                <option value="remaining" data-i18n="queue.sort.remaining">Remaining size</option>
                                 <option value="progress" data-i18n="queue.sort.progress">Progress</option>
+                                <option value="speed" data-i18n="queue.sort.speed">Speed</option>
+                                <option value="eta" data-i18n="queue.sort.eta">Time left</option>
+                                <option value="priority" data-i18n="queue.sort.priority">Priority</option>
                                 <option value="group" data-i18n="queue.sort.group">Group</option>
                                 <option value="filename" data-i18n="queue.sort.filename">Filename</option>
                             </select>
+                            <button id="queue-sort-dir" type="button" data-dir="desc"
+                                class="tg-input text-sm w-9 h-9 p-0 inline-flex items-center justify-center align-middle"
+                                data-i18n-title="queue.sort.descending" title="Descending"
+                                data-i18n-aria-label="queue.sort.descending" aria-label="Descending">
+                                <i class="ri-sort-desc"></i>
+                            </button>
+                            </div>
+                            </div>
+                            <div class="shrink-0">
+                            <button id="queue-filter-toggle" type="button" aria-expanded="false" aria-controls="queue-filter-panel"
+                                class="tg-input text-sm h-9 px-2.5 inline-flex items-center gap-1 align-middle"
+                                data-i18n-title="queue.filters.title" title="Filters">
+                                <i class="ri-filter-3-line"></i><span class="hidden sm:inline" data-i18n="queue.filters.title">Filters</span>
+                                <span id="queue-filter-count" class="hidden text-[10px] px-1.5 rounded-full bg-tg-blue/20 text-tg-blue tabular-nums"></span>
+                            </button>
                             </div>
                             <div id="queue-actions-inline" class="shrink-0">
                                 <div id="queue-bucket-actions" class="queue-bucket-actions">
@@ -1890,6 +2009,31 @@
                                 </div>
                             </div>
                         </div>
+                        <!-- Queue filters (#140): combined with the status chips and search. -->
+                        <div id="queue-filter-panel" class="hidden mt-3 border-t border-tg-border/50 pt-3 space-y-3" role="group" aria-labelledby="queue-filter-toggle">
+                            <div>
+                                <div class="text-xs text-tg-textSecondary mb-1.5" data-i18n="queue.filters.kind">Media type</div>
+                                <div id="queue-filter-kinds" class="flex flex-wrap gap-1.5"></div>
+                            </div>
+                            <div>
+                                <div class="text-xs text-tg-textSecondary mb-1.5" data-i18n="queue.filters.chat">Chat</div>
+                                <div id="queue-filter-chats" class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto"></div>
+                            </div>
+                            <div class="flex flex-wrap items-end gap-3">
+                                <label class="text-xs text-tg-textSecondary">
+                                    <span data-i18n="queue.filters.size_min">Min size (MB)</span>
+                                    <input id="queue-filter-size-min" type="number" min="0" step="any" inputmode="decimal" class="tg-input w-28 text-sm mt-1 block">
+                                </label>
+                                <label class="text-xs text-tg-textSecondary">
+                                    <span data-i18n="queue.filters.size_max">Max size (MB)</span>
+                                    <input id="queue-filter-size-max" type="number" min="0" step="any" inputmode="decimal" class="tg-input w-28 text-sm mt-1 block">
+                                </label>
+                                <button id="queue-filter-clear" type="button"
+                                    class="px-3 py-1.5 text-xs rounded-lg bg-tg-bg/60 hover:bg-tg-hover text-tg-text flex items-center gap-1.5">
+                                    <i class="ri-filter-off-line" aria-hidden="true"></i><span data-i18n="queue.filters.clear">Clear filters</span>
+                                </button>
+                            </div>
+                        </div>
                     </section>
 
                     <!-- Floating selection bar — appears at the bottom of the
@@ -1922,6 +2066,23 @@
                             data-i18n-title="queue.action.dismiss" title="Dismiss">
                             <i class="ri-delete-bin-line"></i><span class="hidden sm:inline" data-i18n="queue.action.dismiss">Dismiss</span>
                         </button>
+                        <span class="w-px h-5 bg-tg-border"></span>
+                        <button data-batch-action="priority" data-priority="high" type="button"
+                            class="px-2.5 py-1 text-xs rounded-lg bg-tg-bg/60 hover:bg-tg-hover text-tg-text flex items-center gap-1.5"
+                            data-i18n-title="queue.priority.set_high" title="High priority">
+                            <i class="ri-arrow-up-double-line"></i><span class="hidden sm:inline" data-i18n="queue.priority.set_high">High priority</span>
+                        </button>
+                        <button data-batch-action="priority" data-priority="normal" type="button"
+                            class="px-2.5 py-1 text-xs rounded-lg bg-tg-bg/60 hover:bg-tg-hover text-tg-text flex items-center gap-1.5"
+                            data-i18n-title="queue.priority.set_normal" title="Normal priority">
+                            <i class="ri-subtract-line"></i><span class="hidden sm:inline" data-i18n="queue.priority.set_normal">Normal</span>
+                        </button>
+                        <button data-batch-action="priority" data-priority="low" type="button"
+                            class="px-2.5 py-1 text-xs rounded-lg bg-tg-bg/60 hover:bg-tg-hover text-tg-text flex items-center gap-1.5"
+                            data-i18n-title="queue.priority.set_low" title="Low priority">
+                            <i class="ri-arrow-down-double-line"></i><span class="hidden sm:inline" data-i18n="queue.priority.set_low">Low priority</span>
+                        </button>
+                        <span class="w-px h-5 bg-tg-border"></span>
                         <button data-batch-action="cancel" type="button"
                             class="px-2.5 py-1 text-xs rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-400 flex items-center gap-1.5"
                             data-i18n-title="queue.action.cancel" title="Cancel">
@@ -4107,6 +4268,50 @@
                 <div id="page-maintenance-recovery" class="hidden max-w-5xl mx-auto px-3 sm:px-4" data-admin-only
                      data-page-title-key="maintenance.recovery.page_title"
                      data-page-subtitle-key="maintenance.recovery.subtitle">
+                    <!-- Chat names and folder names (#136). maintenance-names.js -->
+                    <section id="names-card" class="bg-tg-panel rounded-xl p-4 mb-3">
+                        <h2 class="text-tg-text text-base font-semibold" data-i18n="maintenance.names.title">Chat names</h2>
+                        <p class="text-xs text-tg-textSecondary mt-0.5" data-i18n="maintenance.names.help">Ask Telegram again for the name and photo of every chat with downloads or settings. Use it when a chat still shows as "Unknown chat". Chats that cannot be named are listed with the reason.</p>
+                        <label class="inline-flex items-center gap-1.5 text-xs text-tg-text cursor-pointer mt-3">
+                            <input id="names-renamed" type="checkbox" class="rounded border-tg-border bg-tg-bg accent-tg-blue">
+                            <span data-i18n="maintenance.names.renamed">Also take the new names of chats renamed on Telegram</span>
+                        </label>
+                        <div class="mt-3">
+                            <button id="names-refresh-btn" type="button" class="tg-btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1.5">
+                                <i class="ri-refresh-line"></i><span data-i18n="maintenance.names.refresh">Refresh chat names</span>
+                            </button>
+                        </div>
+                        <div id="names-progress" class="hidden mt-3 h-2 bg-tg-bg/60 rounded overflow-hidden">
+                            <div id="names-progress-bar" class="h-full bg-tg-blue transition-all" style="width:0%"></div>
+                        </div>
+                        <div id="names-progress-text" class="hidden text-[11px] text-tg-textSecondary mt-1"></div>
+                        <div id="names-result" class="hidden mt-3 text-xs space-y-1"></div>
+                    </section>
+                    <section id="folders-card" class="bg-tg-panel rounded-xl p-4 mb-3">
+                        <h2 class="text-tg-text text-base font-semibold" data-i18n="maintenance.folders.title">Folder names</h2>
+                        <p class="text-xs text-tg-textSecondary mt-0.5" data-i18n="maintenance.folders.help">Move each chat's downloaded files into a folder with the chat's current name, where its new downloads go. Folders inside it (media type, topics) stay the same. Files are never overwritten, a folder other chats also use is left alone, and downloads pause while files move. Mirror backups upload moved files again under the new folder.</p>
+                        <div class="mt-3 flex items-center gap-2 flex-wrap">
+                            <button id="folders-check-btn" type="button" class="tg-btn-secondary text-xs px-3 py-1.5 inline-flex items-center gap-1.5">
+                                <i class="ri-search-line"></i><span data-i18n="maintenance.folders.check">Check folders</span>
+                            </button>
+                            <label id="folders-select-all-wrap" class="hidden inline-flex items-center gap-1.5 text-xs text-tg-text cursor-pointer">
+                                <input id="folders-select-all" type="checkbox" class="rounded border-tg-border bg-tg-bg accent-tg-blue" checked>
+                                <span data-i18n="maintenance.recovery.select_all">Select all</span>
+                            </label>
+                            <div class="flex-1"></div>
+                            <button id="folders-apply-btn" type="button" class="hidden tg-btn text-xs px-3 py-1.5 inline-flex items-center gap-1.5">
+                                <i class="ri-folder-transfer-line"></i><span data-i18n="maintenance.folders.apply">Rename folders</span>
+                            </button>
+                        </div>
+                        <div id="folders-progress" class="hidden mt-3 h-2 bg-tg-bg/60 rounded overflow-hidden">
+                            <div id="folders-progress-bar" class="h-full bg-tg-blue transition-all" style="width:0%"></div>
+                        </div>
+                        <div id="folders-progress-text" class="hidden text-[11px] text-tg-textSecondary mt-1"></div>
+                        <div id="folders-result" class="hidden mt-3 text-xs space-y-1"></div>
+                        <div id="folders-list" class="mt-3 space-y-2"></div>
+                    </section>
+                    <!-- Message links (#144). maintenance-relink.js renders it. -->
+                    <section id="relink-card" class="bg-tg-panel rounded-xl p-4 mb-3"></section>
                     <section class="bg-tg-panel rounded-xl p-4 mb-3">
                         <div class="flex items-start justify-between gap-3 flex-wrap">
                             <div class="min-w-0 flex-1">

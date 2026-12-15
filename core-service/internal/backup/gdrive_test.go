@@ -32,6 +32,7 @@ type fixtureDriveSession struct {
 	name, parent string
 	size         int64
 	data         []byte
+	fields       string // the fields= value from the session start, as real Drive honours it
 }
 
 // fixtureDrive models the Drive v3 REST surface the provider uses: files.list
@@ -52,6 +53,8 @@ type fixtureDrive struct {
 	hook                                                             func(w http.ResponseWriter, r *http.Request) bool
 	afterChunk                                                       func(w http.ResponseWriter, s *fixtureDriveSession) bool
 	finalize                                                         func(f *fixtureDriveFile)
+	ignoreFields                                                     bool // answer every finished upload with the minimal resource
+	gets                                                             int
 }
 
 func newFixtureDrive(t *testing.T) *fixtureDrive {
@@ -197,6 +200,7 @@ func (f *fixtureDrive) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
 		f.list(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
+		f.gets++
 		file := f.files[strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")]
 		if file == nil {
 			driveFail(w, 404, "notFound")
@@ -285,7 +289,10 @@ func (f *fixtureDrive) startSession(w http.ResponseWriter, r *http.Request) {
 		driveFail(w, 400, "badRequest")
 		return
 	}
-	s := &fixtureDriveSession{size: size}
+	s := &fixtureDriveSession{size: size, fields: r.URL.Query().Get("fields")}
+	if f.ignoreFields {
+		s.fields = ""
+	}
 	if r.Method == http.MethodPatch {
 		s.target = strings.TrimPrefix(r.URL.Path, "/upload/drive/v3/files/")
 		if f.files[s.target] == nil {
@@ -373,6 +380,11 @@ func (f *fixtureDrive) complete(w http.ResponseWriter, id string, s *fixtureDriv
 	}
 	if f.finalize != nil {
 		f.finalize(file)
+	}
+	if s.fields == "" {
+		// Real Drive returns only this minimal resource when no fields were requested.
+		driveJSON(w, 200, map[string]any{"kind": "drive#file", "id": file.id, "name": file.name, "mimeType": file.mime})
+		return
 	}
 	driveJSON(w, 200, f.resource(file))
 }
@@ -670,5 +682,32 @@ func TestGDriveManagerMirrorAndConnectionTest(t *testing.T) {
 	waitBackup(t, m, id, 1, 0)
 	if file := f.byPath("chat/photo.jpg"); file == nil || string(file.data) != "telegram photo bytes" {
 		t.Fatal("mirror did not publish the file")
+	}
+}
+
+// A finished upload answered without checksums is read back once instead of
+// being deleted as corrupt.
+func TestGDriveUploadReadsBackMinimalFinishResponse(t *testing.T) {
+	f := newFixtureDrive(t)
+	f.ignoreFields = true
+	p := f.provider(f.config())
+	res, err := p.Upload(context.Background(), "a/b.bin", bytes.NewReader([]byte("payload")), 7, nil)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if res.Bytes != 7 || res.ETag == "" {
+		t.Fatalf("result: %+v", res)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deletes != 0 || f.gets != 1 {
+		t.Fatalf("deletes=%d gets=%d", f.deletes, f.gets)
+	}
+	found := false
+	for _, file := range f.files {
+		found = found || (file.name == "b.bin" && string(file.data) == "payload")
+	}
+	if !found {
+		t.Fatal("uploaded file is missing")
 	}
 }

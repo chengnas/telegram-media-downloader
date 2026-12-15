@@ -68,6 +68,9 @@ This page lists what the current 3.x release (3.11) does. Detailed guides:
     is retried after the wait instead of failing.
   - **Forum topics and several destinations**: routes from a source topic
     (or all topics) to a destination chat and topic, up to 100 per chat.
+  - **Copy topics**: an all-topics route can copy the source's forum topics
+    into the destination group, creating each topic by name on its first
+    message and keeping every source topic paired with its copy.
   - **Direct forward**: Telegram's native forward is tried first, with an
     upload as fallback. The **direct scan route** forwards new and backfilled
     messages without downloading them, or forwards and downloads both.
@@ -126,6 +129,11 @@ This page lists what the current 3.x release (3.11) does. Detailed guides:
   message with senders, replies, forwards, topics and service messages,
   keeps messages deleted on Telegram, and shows them as a conversation you
   can read offline, search and export to HTML or JSON.
+- **Comments** of a channel: *Comments…* on the channel's page adds its
+  discussion group, where Telegram keeps every comment, as a chat (joining
+  it when needed). Live monitoring and backfills then download the files
+  posted in comments under every post, skipping the channel's own posts
+  that Telegram copies into the group.
 - **Import an existing collection**: match a folder of files downloaded
   earlier (by any app) to the chat's messages by message ID, name and size,
   review the uncertain ones, then copy, move, keep in place or register at
@@ -190,6 +198,20 @@ Details and setup: [AI: faces, NSFW and previews](AI.md).
 - Database integrity check, VACUUM and on-demand database snapshot.
 - File verification, thumbnail rebuild, reindex, log viewer and download,
   and a recovery page for downloads that lost their chat or account.
+- **Chat names** (Tools → Recovery): ask Telegram again for the name and
+  photo of every chat, with progress and the chats that could not be named.
+  A chat list Telegram cannot page to its end no longer stops it: chats
+  missing from the lists are asked for one by one. Optionally takes the new
+  names of chats renamed on Telegram.
+- **Folder names** (Tools → Recovery): move a chat's files from folders
+  named after its ID or an old name into the folder named after the chat,
+  where new downloads go. A preview lists what moves; media-type and topic
+  folders stay, files are never overwritten, folders other chats use are
+  left alone, archived files move on their drive, and downloads pause while
+  files move.
+- **Keep the computer awake** (Settings → Download): no system sleep while
+  jobs run, or while the server runs. See
+  [Configuration](CONFIGURATION.md#keep-the-computer-awake).
 - **Disk rotation**: with **Settings → Auto-rotate when full** on
   (`diskManagement.enabled`), every `diskManagement.sweepIntervalMin` minutes
   (default 10) the server compares the library size with `maxTotalSize` and,

@@ -24,7 +24,15 @@ import { t as i18nT, tf as i18nTf } from './i18n.js';
 import { confirmSheet, openSheet } from './sheet.js';
 import { navigate } from './router.js';
 import { ws } from './ws.js';
-import { NEW_CHAT_FILTERS, saveChatConfig, findConfigGroup, findDialog } from './add-sheet.js';
+import { saveChatConfig, findConfigGroup, findDialog } from './add-sheet.js';
+import {
+    dashboardPrefsLoaded,
+    getFolders,
+    getNewChatDefaults,
+    loadDashboardPrefs,
+    onDashboardPrefsChange,
+    setChatFolders,
+} from './dashboard-prefs.js';
 import {
     accessAccountsLine,
     accessAdvice,
@@ -409,6 +417,60 @@ async function onAccessAction(kind, btn) {
 
 // ---- Rendering ------------------------------------------------------------
 
+const DEFAULT_VIEW_LABEL = {
+    '': () => i18nT('chat.default_view.default', 'Default'),
+    media: () => i18nT('chat.default_view.media', 'Media'),
+    conversation: () => i18nT('chat.default_view.conversation', 'Conversation'),
+};
+
+/** Folder checkboxes only (re-painted when the folder list changes). */
+function folderListHtml() {
+    const folders = getFolders();
+    if (!folders.length) {
+        return `<p class="cd-help">${escapeHtml(i18nT('chat.folders.none', 'No folders yet.'))}
+            <button type="button" class="cd-pill-btn" data-cd-manage-folders>${escapeHtml(i18nT('chat.folders.manage', 'Manage folders'))}</button></p>`;
+    }
+    const id = String(cur.id);
+    return `<div class="cd-topic-list" role="group" aria-labelledby="cd-folders-label">
+        ${folders
+            .map(
+                (f) => `
+            <label class="cd-topic-option">
+                <input type="checkbox" class="cd-checkbox-input" data-cd-folder value="${escapeHtml(f.id)}" ${f.chats.includes(id) ? 'checked' : ''}>
+                <span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span>
+                <span class="cd-topic-name">${escapeHtml(f.name)}</span>
+            </label>`,
+            )
+            .join('')}
+    </div>
+    <div class="cd-actions mt-2"><button type="button" class="cd-pill-btn" data-cd-manage-folders>${escapeHtml(i18nT('chat.folders.manage', 'Manage folders'))}</button></div>`;
+}
+
+/** "In the dashboard": how a click on this chat opens it + its sidebar folders (#143). */
+function dashboardSectionHtml(g) {
+    const view = g?.defaultView === 'media' || g?.defaultView === 'conversation' ? g.defaultView : '';
+    return `
+        <section class="cd-section" aria-labelledby="cd-h-dashboard">
+            <h3 id="cd-h-dashboard" class="cd-heading">${escapeHtml(i18nT('chat.section.dashboard', 'In the dashboard'))}</h3>
+            <div class="cd-card">
+                <div class="cd-subheading" id="cd-default-view-label"><i class="ri-cursor-line" aria-hidden="true"></i>${escapeHtml(i18nT('chat.default_view.title', 'Open this chat in'))}</div>
+                <div id="cd-default-view" class="gf-seg cd-seg" role="radiogroup" aria-labelledby="cd-default-view-label">
+                    ${['', 'media', 'conversation']
+                        .map(
+                            (v) => `
+                        <button type="button" role="radio" data-default-view="${v}"
+                            class="gf-seg-btn ${v === view ? 'active' : ''}"
+                            aria-checked="${v === view ? 'true' : 'false'}"><span>${escapeHtml(DEFAULT_VIEW_LABEL[v]())}</span></button>`,
+                        )
+                        .join('')}
+                </div>
+                <p class="cd-help">${escapeHtml(i18nT('chat.default_view.help', 'Conversation opens only when “Save all messages” is on; otherwise the media gallery opens. Default follows Settings → Dashboard.'))}</p>
+                <div class="cd-subheading" id="cd-folders-label"><i class="ri-folder-user-line" aria-hidden="true"></i>${escapeHtml(i18nT('chat.folders.title', 'Folders'))}</div>
+                <div id="cd-folders">${folderListHtml()}</div>
+            </div>
+        </section>`;
+}
+
 function switchRow({ id, label, sub, on, disabled = false, extraClass = '' }) {
     return `
         <button type="button" role="switch" id="${id}" class="cd-switch-row ${extraClass}"
@@ -475,6 +537,8 @@ function forwardRouteHtml(route = {}, index = 0, groups) {
             <option value="0">${escapeHtml(i18nT('group.fwd.no_topic', 'No topic'))}</option>
         </select></div></div>
         <p class="cd-help cd-route-full" data-route-topics-status role="status"></p><p class="cd-help cd-route-full hidden" data-route-wildcard-note>${escapeHtml(i18nT('group.fwd.all_topics_route_note', 'This route includes all source topics.'))}</p>
+        <div class="cd-route-full hidden" data-route-mirror-wrap><label class="cd-topic-option"><input type="checkbox" class="cd-checkbox-input" data-route-mirror ${route.mirrorTopics ? 'checked' : ''}><span class="cd-checkbox-control" aria-hidden="true"><i class="ri-check-line"></i></span><span class="cd-topic-name">${escapeHtml(i18nT('group.fwd.mirror_topics', 'Copy topics'))}</span></label>
+        <p class="cd-help">${escapeHtml(i18nT('group.fwd.mirror_topics_help', 'Each source topic goes to the destination topic with the same name. Missing topics are created on the first message, and each pair is remembered.'))}</p></div>
     </fieldset>`;
 }
 
@@ -693,6 +757,24 @@ function updateRouteWildcardState() {
         if (remove) remove.disabled = routes.length <= 1;
         const sourceAll = source && !source.closest('[data-route-source-topic-wrap]')?.classList.contains('hidden') && sourceID === 0;
         card.querySelector('[data-route-wildcard-note]')?.classList.toggle('hidden', !sourceAll);
+        // Copy topics: all source topics into a group (it needs Topics turned on;
+        // the forward says so when it has none).
+        const targetTopic = card.querySelector('[data-route-destination-topic]');
+        const destinationGroup = Boolean(destinationID) && !['storage', 'me'].includes(destinationID);
+        card.querySelector('[data-route-mirror-wrap]')?.classList.toggle('hidden', !(sourceAll && destinationGroup));
+        const mirror = sourceAll && destinationGroup && Boolean(card.querySelector('[data-route-mirror]')?.checked);
+        const topicWrap = targetTopic?.closest('[data-route-destination-topic-wrap]');
+        if (targetTopic && mirror) {
+            targetTopic.value = '0';
+            targetTopic.dataset.selected = '0';
+            if (topicWrap && !topicWrap.classList.contains('hidden')) {
+                topicWrap.classList.add('hidden');
+                topicWrap.dataset.mirrorHidden = '1';
+            }
+        } else if (topicWrap?.dataset.mirrorHidden === '1') {
+            topicWrap.classList.remove('hidden');
+            delete topicWrap.dataset.mirrorHidden;
+        }
 
         const sourceCache = new Map((source?._searchOptions || []).map((item) => [item.value, item]));
         const destinationCache = new Map((destination?._searchOptions || []).map((item) => [item.value, item]));
@@ -779,14 +861,20 @@ export function preloadGroupTopics(groupId) {
 
 function collectForwardRoutes() {
     return [...document.querySelectorAll('[data-forward-route]')]
-        .map((card) => ({
-            sourceTopicId: Number(card.querySelector('[data-route-source-topic]')?.dataset.selected ?? card.querySelector('[data-route-source-topic]')?.value) || 0,
+        .map((card) => {
+            const sourceTopicId = Number(card.querySelector('[data-route-source-topic]')?.dataset.selected ?? card.querySelector('[data-route-source-topic]')?.value) || 0;
+            const mirrorTopics = sourceTopicId === 0 && !card.querySelector('[data-route-mirror-wrap]')?.classList.contains('hidden')
+                && Boolean(card.querySelector('[data-route-mirror]')?.checked);
+            return {
+            sourceTopicId,
             destinationGroupId: card.querySelector('[data-route-destination]')?.value || '',
-            destinationTopicId: Number(card.querySelector('[data-route-destination-topic]')?.dataset.selected ?? card.querySelector('[data-route-destination-topic]')?.value) || 0,
+            destinationTopicId: mirrorTopics ? 0 : Number(card.querySelector('[data-route-destination-topic]')?.dataset.selected ?? card.querySelector('[data-route-destination-topic]')?.value) || 0,
+            ...(mirrorTopics ? { mirrorTopics: true } : {}),
             captionMode: 'inherit',
             captionModeOverride: false,
             ...JSON.parse(card.dataset.captionSettings || '{}'),
-        }))
+            };
+        })
         .filter((route) => route.destinationGroupId);
 }
 
@@ -851,6 +939,9 @@ function render() {
     const selectedTopics = new Set((topicRule.ids || []).map(String));
     const filters = filtersNow();
     const rescue = ['on', 'off', 'auto'].includes(g?.rescueMode) ? g.rescueMode : 'auto';
+    // A chat not in the config yet shows the "Defaults for new chats"
+    // archive setting the server will give it on the first save.
+    const archiveOn = g ? g.archiveMessages === true : cur.draftArchive === true;
     const suspended = g?.suspended === true;
     const blocked = blockedNow();
     const fwdBlocked = isBlockedAccess(g?.forwardAccess) && forwardingEnabled;
@@ -901,6 +992,7 @@ function render() {
                 <button type="button" id="group-backfill-btn" class="tg-btn cd-action" ${blocked ? `disabled title="${escapeHtml(i18nT('access.backfill_off', "This chat can't be reached"))}"` : ''}>
                     <i class="ri-history-line" aria-hidden="true"></i><span>${escapeHtml(i18nT('chat.backfill', 'Backfill…'))}</span>
                 </button>
+                ${(d?.type || g?.type) === 'channel' ? commentsButtonHtml() : ''}
             </div>
         </section>
 
@@ -977,7 +1069,7 @@ function render() {
                     id: 'archive-messages-toggle',
                     label: i18nT('chat.archive_messages.label', 'Save all messages'),
                     sub: i18nT('chat.archive_messages.sub', 'Keep the text of every message (and edits and deletions) so you can read, search and export this chat offline. Media still follows the download filters.'),
-                    on: g?.archiveMessages === true,
+                    on: archiveOn,
                 })}
                 <div class="cd-actions mt-2">
                     <button type="button" class="tg-btn-secondary cd-action" data-cd-messages>
@@ -986,6 +1078,8 @@ function render() {
                 </div>
             </div>
         </section>
+
+${dashboardSectionHtml(g)}
 
         <section class="cd-section" aria-labelledby="cd-h-forward">
             <h3 id="cd-h-forward" class="cd-heading">${escapeHtml(i18nT('chat.section.forward', 'Forward to'))}</h3>
@@ -1285,6 +1379,10 @@ async function loadDialogMeta(token) {
     const meta = document.querySelector('#page-chat [data-cd-meta]');
     if (meta) meta.textContent = heroMeta();
     const d = findDialog(cur.id);
+    const actions = document.querySelector('#page-chat .cd-hero .cd-actions');
+    if (d?.type === 'channel' && actions && !actions.querySelector('[data-cd-comments]')) {
+        actions.insertAdjacentHTML('beforeend', commentsButtonHtml());
+    }
     // A chat that's only in the dialogs list (not configured, nothing
     // downloaded): its real name arrives with them.
     if (d?.name && (!cur.name || /^Unknown/.test(cur.name))) {
@@ -1544,6 +1642,69 @@ async function openBackfill() {
         .catch((e) => console.error('backfill sheet', e));
 }
 
+function commentsButtonHtml() {
+    return `<button type="button" class="tg-btn-secondary cd-action" data-cd-comments>
+                    <i class="ri-chat-3-line" aria-hidden="true"></i><span>${escapeHtml(i18nT('chat.comments.button', 'Comments…'))}</span>
+                </button>`;
+}
+
+// Comments (#141): every comment under a channel's posts is a message in
+// the channel's discussion group. Adding that group as a chat lets the
+// monitor and backfills download the files posted in comments.
+async function openComments(btn) {
+    const id = cur.id;
+    const channelName = cur.name;
+    const fail = (err) => showToast(err?.message || i18nT('chat.comments.failed', 'Could not read the comments group.'), 'error');
+    btn.disabled = true;
+    let chat;
+    try {
+        chat = (await api.get(`/api/dialogs/${encodeURIComponent(id)}/comments`, { timeoutMs: 130_000 }))?.comments;
+    } catch (err) {
+        if (err?.status === 404) showToast(i18nT('chat.comments.none', 'This channel has comments turned off.'), 'info');
+        else fail(err);
+        return;
+    } finally {
+        btn.disabled = false;
+    }
+    if (!chat?.id) return;
+    if (findConfigGroup(chat.id)) {
+        navigate(`#/groups/${encodeURIComponent(chat.id)}`);
+        return;
+    }
+    const message = [
+        i18nTf('chat.comments.explain', { name: chat.name }, `Comments on this channel are kept in its discussion group “{name}”. Add that group as a chat to download the files posted in comments: this channel's file types plus documents, which you can change on its page.`),
+        chat.member
+            ? i18nT('chat.comments.member', 'Then use Backfill on it for older comments.')
+            : i18nT('chat.comments.join', 'Your account will join the group: new comments only reach members, and a private group can only be read by them. Then use Backfill on it for older comments.'),
+    ].join('\n\n');
+    const ok = await confirmSheet({
+        title: i18nT('chat.comments.title', 'Download comments'),
+        message,
+        confirmLabel: chat.member ? i18nT('chat.comments.add', 'Add comments group') : i18nT('chat.comments.join_add', 'Join and add'),
+    });
+    if (!ok || !cur || cur.id !== id) return;
+    btn.disabled = true;
+    try {
+        if (!chat.member) {
+            chat = (await api.post(`/api/dialogs/${encodeURIComponent(id)}/comments/join`, {}, { timeoutMs: 130_000 }))?.comments || chat;
+        }
+        await saveChatConfig(chat.id, {
+            name: i18nTf('chat.comments.name', { name: channelName }, '{name} · Comments'),
+            enabled: true,
+            // Skips the channel's own posts, which Telegram copies into the group.
+            commentsOf: id,
+            // Files posted in comments are often documents (#141).
+            filters: { ...filtersNow(), files: true },
+        });
+        showToast(i18nT('chat.comments.added', 'Comments group added.'), 'success');
+        navigate(`#/groups/${encodeURIComponent(chat.id)}`);
+    } catch (err) {
+        fail(err);
+    } finally {
+        btn.disabled = false;
+    }
+}
+
 async function deleteFiles() {
     const ok = await confirmSheet({
         title: i18nT('group.data.delete_files', 'Delete files only'),
@@ -1746,6 +1907,8 @@ function onClick(e) {
     if (t.closest('[data-cd-messages]')) return void navigate(`#/messages/${encodeURIComponent(cur.id)}`);
     if (t.closest('[data-cd-import]')) return void navigate(`#/import/${encodeURIComponent(cur.id)}`);
     if (t.closest('#group-backfill-btn')) return void openBackfill();
+    const commentsBtn = t.closest('[data-cd-comments]');
+    if (commentsBtn) return void openComments(commentsBtn);
     if (t.closest('[data-cd-save]')) {
         queueSave({ autoForward: { routes: collectForwardRoutes() } }, 0);
         return void flush();
@@ -1819,6 +1982,8 @@ function onClick(e) {
             syncDirectForwardToggle();
         } else if (sw.id === 'archive-messages-toggle') {
             setSwitch(sw.id, on);
+            cur.draftArchive = on;
+            cur.draftTouched = true;
             if (cur.group) cur.group.archiveMessages = on;
             queueSave({ archiveMessages: on }, 0);
         } else if (sw.id === 'topics-enable-toggle') {
@@ -1840,8 +2005,34 @@ function onClick(e) {
         // Keep the local copy in step so a first save (new chat) sends it.
         const key = chip.dataset.filter;
         if (cur.group) cur.group.filters = { ...(cur.group.filters || {}), [key]: on };
-        else cur.draftFilters[key] = on;
+        else {
+            cur.draftFilters[key] = on;
+            cur.draftTouched = true;
+        }
         queueSave({ filters: { [key]: on } });
+        return;
+    }
+
+    if (t.closest('[data-cd-manage-folders]')) {
+        navigate('#/settings/card-dashboard');
+        return;
+    }
+    const dv = t.closest('#cd-default-view [data-default-view]');
+    if (dv) {
+        const v = dv.dataset.defaultView;
+        for (const b of document.querySelectorAll('#cd-default-view [data-default-view]')) {
+            const sel = b === dv;
+            b.setAttribute('aria-checked', sel ? 'true' : 'false');
+            b.classList.toggle('active', sel);
+        }
+        // Keep the sidebar's copy in step (an empty value deletes the key
+        // on the server, and the save merge would otherwise keep the old one).
+        for (const g of [cur.group, findConfigGroup(cur.id)]) {
+            if (!g) continue;
+            if (v) g.defaultView = v;
+            else delete g.defaultView;
+        }
+        queueSave({ defaultView: v }, 0);
         return;
     }
 
@@ -1858,6 +2049,18 @@ function onClick(e) {
 
 async function onChange(e) {
     if (!cur) return;
+    if (e.target.matches('[data-cd-folder]')) {
+        const ids = [...document.querySelectorAll('#cd-folders [data-cd-folder]:checked')].map((x) => x.value);
+        setSaveStatus('saving');
+        try {
+            await setChatFolders(cur.id, ids);
+            setSaveStatus('saved');
+        } catch (err) {
+            setSaveStatus('error', err?.data?.error || err?.message || 'Save failed');
+            repaintFolders();
+        }
+        return;
+    }
     const id = e.target.id;
     if (e.target.matches('[data-global-caption-mode]')) {
         document.querySelector('[data-global-caption-override-wrap]')?.classList.toggle('hidden', e.target.value !== 'custom');
@@ -1933,6 +2136,8 @@ async function onChange(e) {
         if (e.target.matches('[data-route-source-topic], [data-route-destination-topic]')) {
             e.target.dataset.selected = e.target.value;
             filterSearchOptions(e.target);
+            updateRouteWildcardState();
+        } else if (e.target.matches('[data-route-mirror]')) {
             updateRouteWildcardState();
         }
         const routes = collectForwardRoutes();
@@ -2073,6 +2278,10 @@ function wire(el) {
 function wireWs() {
     if (wsWired) return;
     wsWired = true;
+    // Folders added / renamed / removed elsewhere (Settings, another tab).
+    onDashboardPrefsChange(() => {
+        if (cur && document.body.dataset.page === 'chat') repaintFolders();
+    });
     // A backfill completes files in bursts — refetch the numbers once
     // things settle, not per file.
     let timer = null;
@@ -2142,7 +2351,9 @@ export function showChatDetails({ groupId, from = null, fromGroup = null, onName
         forumTopics,
         topicsUnavailable,
         group: group ? { ...group, filters: { ...(group.filters || {}) } } : null,
-        draftFilters: { ...NEW_CHAT_FILTERS },
+        draftFilters: { ...getNewChatDefaults().filters },
+        draftArchive: getNewChatDefaults().archiveMessages,
+        draftTouched: false,
         name: getGroupName(id, { fallback: findDialog(id)?.name }),
         onName,
         stats: null,
@@ -2156,6 +2367,23 @@ export function showChatDetails({ groupId, from = null, fromGroup = null, onName
     wireWs();
     setSaveStatus('idle');
     const token = cur.token;
+    // Prefs not fetched yet (deep link straight to this page): repaint the
+    // new-chat draft and the folder list once they arrive.
+    if (!dashboardPrefsLoaded()) {
+        void loadDashboardPrefs().then(() => {
+            if (cur?.token !== token) return;
+            if (!cur.group && !cur.draftTouched && !pending) {
+                const d = getNewChatDefaults();
+                cur.draftFilters = { ...d.filters };
+                cur.draftArchive = d.archiveMessages;
+                for (const chip of document.querySelectorAll('#filter-options .cd-chip[data-filter]')) {
+                    chip.setAttribute('aria-pressed', d.filters[chip.dataset.filter] ? 'true' : 'false');
+                }
+                setSwitch('archive-messages-toggle', d.archiveMessages);
+            }
+            repaintFolders();
+        });
+    }
     loadStats(token);
     loadAccountsAndPeers(token);
     loadDialogMeta(token);
@@ -2172,6 +2400,12 @@ export function showChatDetails({ groupId, from = null, fromGroup = null, onName
             if (cur?.token === token) syncDirectForwardToggle();
         });
     }
+}
+
+/** Re-paint the folder checkboxes (folder list changed / save failed). */
+export function repaintFolders() {
+    const box = document.getElementById('cd-folders');
+    if (box && cur) box.innerHTML = folderListHtml();
 }
 
 /** The router is leaving the page — send any edit still waiting. */

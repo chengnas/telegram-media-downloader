@@ -14,6 +14,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/botnick/telegram-media-downloader/core-service/internal/sqliteuri"
 )
 
 //go:embed schema.sql engine_schema.sql
@@ -73,7 +75,6 @@ func Open(ctx context.Context, dataDir string) (*DB, error) {
 // connections after cancellation. Configuring just the first connection leaves
 // subsequent readers/writers without the intended busy timeout or constraints.
 func sqliteDSN(path string) string {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
@@ -87,8 +88,9 @@ func sqliteDSN(path string) string {
 	q.Add("_pragma", "wal_autocheckpoint(1000)")
 	q.Add("_pragma", "journal_size_limit(67108864)")
 	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
-	u.RawQuery = q.Encode()
-	return u.String()
+	// sqliteuri builds a file:/// URI so Windows drive and UNC paths open
+	// correctly instead of being read as a URI authority.
+	return sqliteuri.File(path, q)
 }
 
 func configure(ctx context.Context, db *sql.DB) error {
@@ -386,6 +388,7 @@ func migrateForwardQueue(ctx context.Context, db *sql.DB) error {
 		INSERT INTO tgdl_forward_queue_state(id,paused) VALUES(1,0) ON CONFLICT(id) DO NOTHING;
 		CREATE TABLE IF NOT EXISTS tgdl_forward_queue_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, action TEXT NOT NULL, created_at INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '');
 		CREATE TABLE IF NOT EXISTS tgdl_forward_account_limits (account_id TEXT PRIMARY KEY NOT NULL, blocked_until INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE IF NOT EXISTS tgdl_topic_mirror (source_group TEXT NOT NULL, source_topic INTEGER NOT NULL, dest_group TEXT NOT NULL, dest_topic INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY(source_group,source_topic,dest_group));
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_tgdl_forward_scan_once ON tgdl_forward_queue(group_id,message_id) WHERE source_kind='scan_direct';
 		CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_message ON tgdl_forward_queue(group_id,message_id);
 		CREATE INDEX IF NOT EXISTS idx_tgdl_forward_queue_history ON tgdl_forward_queue(history_id) WHERE history_id<>0;`); err != nil {
@@ -451,16 +454,26 @@ func migrateWorkColumns(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	// Dashboard job priorities (#140) add two lanes to the claim order.
+	var priorityColumn int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_work') WHERE name='priority'`).Scan(&priorityColumn); err != nil {
+		return err
+	}
+	if priorityColumn == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_work ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	var prioritySQL sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_tgdl_work_priority'`).Scan(&prioritySQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if prioritySQL.Valid && !strings.Contains(prioritySQL.String, "ttl_seconds") {
+	if prioritySQL.Valid && (!strings.Contains(prioritySQL.String, "ttl_seconds") || !strings.Contains(prioritySQL.String, "priority>0")) {
 		if _, err := db.ExecContext(ctx, `DROP INDEX idx_tgdl_work_priority`); err != nil {
 			return err
 		}
 	}
-	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_work_priority ON tgdl_work(status,paused,CASE WHEN ttl_seconds>0 THEN 0 WHEN origin='history' THEN 2 ELSE 1 END,id)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_work_priority ON tgdl_work(status,paused,CASE WHEN ttl_seconds>0 THEN 0 WHEN priority>0 THEN 1 WHEN priority<0 THEN 4 WHEN origin='history' THEN 3 ELSE 2 END,id)`); err != nil {
 		return err
 	}
 	var refreshColumn int

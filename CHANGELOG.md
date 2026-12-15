@@ -3,6 +3,8 @@
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- Merged upstream v3.13.0–v3.20.1 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -44,6 +46,133 @@ All notable changes to this project are documented here. The format is based on 
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
 
+## [3.20.1] — 2026-12-15
+Thanks to **[@sampotter123](https://github.com/sampotter123)** for the report in #145.
+### Fixed
+- **Queue page: the toolbar flickered during live updates** (#145). On the plain Queue address the page stored "not the Forward view" as an empty value instead of *no*. Every live update then switched the Forward chip's highlight on or off, and showed or hid the download controls (Pause, Resume), which moved the search box and the buttons beside it. Only the numbers change now.
+- Busy forwarding no longer reloads the whole Queue page several times a second. A change in the forward queue now re-reads the queue at most every 5 seconds. When the download rows still match, it only updates them in place, so the list, scroll position, selection and open menus stay put.
+### Changed
+- Service worker cache version `v320100`.
+
+## [3.20.0] — 2026-12-15
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #144. Thank you!
+### Added
+- **Media from a conversation can be stepped through.** A photo or video opened in a chat's conversation now has previous / next like the gallery, in message order. Past the loaded page it reads more of the archive by itself, keeping the conversation's topic and search; documents and audio step through each other. Closing the viewer leaves the conversation where it was.
+- **Menu on gallery files:** right-click on a computer, or the ⋮ button on a tile on a touch screen (long-press still selects). It offers Open, **Show in conversation**, Pin / Unpin, Download original and Share link. It works with the keyboard too (Shift+F10 or the menu key; arrows, Escape).
+- **Tools → Recovery → Message links** finds the Telegram message of files that lost it, such as files added by *Re-index from disk* whose name has no message number. It reads the chat history (nothing is downloaded), matches the files like an import does, and lists files that were matched, files to review, copies of a file already in the library, files not found on Telegram, and chats whose history could not be read. **Link** writes only catalog fields (message, Telegram media ID, topic); files, folders, history and archive locations stay as they are. The same scan fills in Telegram details older entries lack, so backfills recognise them. One chat or every chat with unlinked files.
+- API: `/api/maintenance/relink` (scan, apply, cancel, clear; `relink_progress` event). Gallery items carry `messageLink` (`linked` or `unlinked`).
+### Changed
+- **The chat header is the same in Media and Conversation view.** The chat name, settings and **Backfill** stay in both, and a **Media | Conversation** switch replaces the old *Read saved messages* and *Gallery* buttons (Conversation is offered only for chats that save messages). On phones they are in the header menu.
+- **Grid / Compact / List** moved from the header into the media toolbar, next to Filter.
+- The sidebar highlights the open chat in both views and on its settings page, and no chat on All media, Settings, Queue and other pages.
+- *Show in conversation* in the viewer is shown disabled with the reason when a file is not linked to a message, instead of missing. Photos opened from **People** now offer it too.
+- Service worker cache version `v320000`.
+
+## [3.19.0] — 2026-12-15
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #143. Thank you!
+### Added
+- **Settings → Dashboard.**
+  - **Open on start:** All media (as before), Chats, Queue, or the last page you had open. It applies when you open the dashboard address without a page. Guests always start on All media.
+  - **Open chats in:** Media or Conversation. Conversation is used only for chats with *Save all messages* on. Each chat can choose for itself on its page (*In the dashboard → Open this chat in*).
+- **Your own chat folders.** Create, rename, reorder and delete them under **Settings → Dashboard → Chat folders**, and tick folders on a chat's page. They appear at the top of the sidebar, can be collapsed, and a chat can be in several. They only arrange the sidebar: download folders and monitoring are not touched. An option hides foldered chats from the type sections. The old sidebar section for chats that only have files is now called **Other**.
+- **Defaults for new chats** (Settings → Dashboard): media types and *Save all messages* for chats you add from now on, including chats added by a backfill. Existing chats keep their settings.
+- **Conversation navigation:**
+  - **Oldest**, **Newest** and **jump to a date**. The page loads that part of the archive directly; there is no need to load older messages again and again.
+  - After a jump, newer messages load when you scroll down.
+  - Clicking a quoted reply loads the original message even when it is far away, or says it is not in the archive.
+- **Show in conversation** in the media viewer opens the saved message a file came from, highlighted with the messages around it. It reads the local archive, so it works even after the message is gone from Telegram.
+- API: `GET /api/chats/{id}/messages` accepts `around=<message id>`, `date=<unix seconds>` and `oldest=1`, and returns `jump: {anchor, found}`. Gallery items carry `messageId`.
+### Changed
+- Service worker cache version `v319000`.
+
+## [3.18.0] — 2026-12-15
+Thanks to **[@sampotter123](https://github.com/sampotter123)** (#142, #137) and **[@M2MTek](https://github.com/M2MTek)** (#134).
+### Fixed
+- **Windows: the server would not start with a data folder on a drive**, e.g. `TGDL_DATA_DIR=D:\AppData\Telegram Media Downloader` failed with `invalid uri authority: D:` (#142). The database address was built as `file://D:/…`, which SQLite reads as a host. Every place that opens a database now builds it the same way (`file:///D:/…`), including the dashboard sessions, read-only views, restore checks and update snapshots. Spaces, `%`, `#` and network shares (`\\server\share`) work too.
+  - CI now starts the Windows server from the settings file with a data folder on another drive.
+- **Queue page on a computer: speed, time left and size stood still** between full redraws (#137). Each row has separate labels for phones and for wider screens, and live updates only changed the first one, which is hidden on a computer. All of them are updated now. While a file downloads, the progress column also shows how much has arrived.
+### Added
+- **Backfills start again by themselves** after they stop on an error (#134). A long backfill that forwards files used to stop with "history queue made no progress before the stall deadline" every 20–30k messages while Telegram held the forwards back, and needed *Run again*.
+  - It now continues from where it stopped after 1, 2, 4, 8, then 15 minutes, and the Backfill page shows when and which retry.
+  - **Settings → Advanced → Automatic backfill retries** sets how many failures in a row without progress end it (default 5, 0 turns it off). A run that makes progress starts the count again.
+### Changed
+- Service worker cache version `v318000`.
+
+## [3.17.0] — 2026-12-12
+Requested by **[@Eternal998](https://github.com/Eternal998)** in #141. Thank you!
+### Added
+- **Download files from a channel's comments.** A channel's page has a new **Comments…** button. Telegram keeps every comment under every post in the channel's discussion group, and the button finds that group and adds it as a chat named "<channel> · Comments". It uses the channel's file types plus documents, and you can change them on the group's page. If the account is not a member yet, it joins the group after you confirm: new comments only reach members, and a private group can only be read by them.
+  - Live monitoring then downloads files from new comments, and **Backfill** on the comments chat fetches older ones, without opening each post.
+  - The channel's own posts, which Telegram copies into the group, are skipped (`commentsOf`), so the channel's files are not downloaded twice.
+- API: `GET /api/dialogs/{id}/comments`, `POST /api/dialogs/{id}/comments/join`.
+### Changed
+- Service worker cache version `v317000`.
+
+## [3.16.0] — 2026-12-11
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #139. Thank you!
+### Added
+- **Windows notification-area icon** (`tgdl-server --tray`, or `TGDL_TRAY=1`). The icon's colour shows the state: downloading, background work, idle, paused, engine stopped or engine error. Hover over it for the counts. The menu shows active and queued downloads, speed, history backfills, forwards, backups, maintenance and keep-awake. It opens the dashboard, the Queue and backfill pages, the downloads folder and the log, and has Pause / Resume downloads, Restart engine, Restart server and Quit (a clean shutdown).
+  - When the server opened its own console window, the window is hidden and the log goes to `<data>/logs/tgdl-server.log`. Started from an open terminal, it keeps printing there.
+- **Start with Windows**, a tick box in the icon's menu (or `tgdl-server autostart on|off`). It starts `tgdl-server --tray` when you sign in.
+- **Startup settings file** (`tgdl-server.env`) on every platform, so the server starts by double-click or from a shortcut without a launcher script. It is found through `TGDL_CONFIG`, next to the executable (portable folders), or in the user config folder (`%APPDATA%\tgdl-server` on Windows).
+  - Use `tgdl-server config set KEY=VALUE`, `config unset`, `config` (show) and `config path`.
+  - Environment variables always win, so Docker, systemd, Scoop and existing scripts are unchanged. Unknown keys stop the start instead of being ignored.
+- `TGDL_LOG_FILE` also writes the server log to a file, keeping one previous file past 10 MB.
+- Scoop adds a **tgdl-server (tray)** Start menu shortcut.
+### Changed
+- Service worker cache version `v316000`.
+
+## [3.15.0] — 2026-12-11
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #140. Thank you!
+### Added
+- **Download order** (Settings → Download): queue order (the default, unchanged), smallest files first, largest files first, or files below a size first (50 MB by default). With a size order, a file that has waited longer than a set time (120 minutes by default, 0 = no limit) starts first, so a steady stream of small files cannot hold a large one back for ever. A change applies to files already queued without a new backfill; running downloads continue.
+- **Download priority per file.** Select rows on the Queue page and set High, Normal or Low priority. High-priority files start before everything except self-destructing media; low-priority files wait until the rest of the queue is done. Priorities can be set while the engine is stopped. Rows show their priority.
+- **Queue filters**: media type (photos, videos, documents, audio, voice, GIFs, stickers), chat, and a size range in MB. Several types or chats can be chosen at once, and the filters combine with the status chips and search.
+- **More sorting**: download order (the order the engine will start files), remaining size, speed and time left, and priority, next to the existing ones. A button switches between ascending and descending. The Queue page remembers its sort and filters.
+- `POST /api/queue/{key}/priority`, the `priority` batch action, and `queuePos` / `priority` on queued rows of `/api/queue/snapshot`; see docs/API.md.
+### Fixed
+- The Queue page's toasts and selection count showed `{2}` instead of the number (for example "{2} updated"), in every language.
+### Changed
+- The pending part of `/api/queue/snapshot` now lists the next 1000 jobs in download order instead of the oldest 1000.
+- Service worker cache version `v315000`.
+
+## [3.14.2] — 2026-12-08
+Contributed by **[@vibe-coder-swaroop](https://github.com/vibe-coder-swaroop)** in #138. Thank you!
+### Fixed
+- **Google Drive backups deleted every file they had just uploaded** (#138). When a resumable upload finishes, Drive answers with only the file's id, name and type unless the request asks for more. The server then saw no size or checksum, decided the upload was corrupt, deleted the new file and reported "unexpected size or checksum". The upload now asks Drive for the size and checksums. If an answer still arrives without them, the server reads the file's details back once before it decides.
+### Changed
+- Service worker cache version `v314200`.
+
+## [3.14.1] — 2026-12-08
+Reported by **[@sampotter123](https://github.com/sampotter123)** in #137, with a detailed WebSocket diagnostic. Thank you!
+### Fixed
+- **The Queue page froze while downloads kept running** (#137). Since the move to the Go server, the server never sent the dashboard a download's start, progress, retry or failure. Only finished files arrived, so progress bars and speeds stood still until the page was reloaded. The server now sends `download_start`, `download_progress` (every running job once a second, in one frame so a busy tab cannot lose a single job's updates), `download_requeued`, `download_finished`, `download_skipped` and `download_error`.
+- **The Queue page catches up by itself.** It re-reads the server's queue after every WebSocket reconnect, when the tab becomes visible again, every 30 seconds while it is open, and soon after an event names a job it does not have. When nothing but the numbers changed, only the numbers are updated, so scrolling and selection stay where they were.
+- A progress sample that arrives after a download finished no longer reopens the row, and a paused job's row stays paused while its last bytes are counted.
+- Percentages are shown as whole numbers (`45%` rather than `45.6789%`), and the second label of the mobile row layout is updated too.
+### Changed
+- WebSocket events `download_start`, `download_progress`, `download_requeued`, `download_finished`, `download_skipped` and `download_error`; see docs/API.md.
+- Service worker cache version `v314100`.
+
+## [3.14.0] — 2026-12-07
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #135 and #136. Thank you!
+### Added
+- **Keep the computer awake** (#135). Settings → Download → *Keep the computer awake*: *Off*, *While downloads and other jobs run* (queued or running downloads, history backfill, imports, archive moves, backup uploads and other background jobs, plus two minutes after) or *While the server runs*. The server holds sleep itself (Windows `SetThreadExecutionState`, macOS `caffeinate`, Linux `systemd-inhibit`), so the dashboard can be closed; the screen may still turn off and the hold ends with the server. A green cup in the header shows while it is held; `GET /api/power/status`.
+- **Refresh chat names** (#136). Tools → Recovery → *Chat names* asks Telegram again for every chat's name and photo, with a progress bar, the chat lists Telegram could not read in full and each chat that could not be named with the reason. *Also take the new names of chats renamed on Telegram* replaces names that are not placeholders.
+- **Folder names** (#136). Tools → Recovery → *Folder names* moves a chat's files from folders named after its ID or an old name into the folder named after the chat, where its new downloads go. *Check folders* lists what would move; media-type and topic folders stay, files are never overwritten (a taken name is reported and the file stays), folders other chats also use are left alone, archived files move on a connected archive drive, the catalog follows each file, and downloads pause while files move.
+### Fixed
+- **Unknown chat names stayed after a refresh** (#136). One chat list Telegram could not page to its end (often *Archived chats*: "Telegram dialogs page is missing its last message") failed the whole name refresh. The refresh now uses the lists that did load, asks for missing groups and channels by ID, and a chat that fails (a photo, an ambiguous ID) no longer stops the others. A list whose last page lacks a cursor is now complete once Telegram's own chat count is reached.
+### Changed
+- Config: `download.preventSleep` (`off`, `jobs`, `always`). `POST /api/maintenance/resync-dialogs` takes `{"renamed": true}` and its result lists `failed` and `warnings`. New `GET`/`POST /api/maintenance/folder-names`. See docs/CONFIGURATION.md.
+- Service worker cache version `v314000`.
+
+## [3.13.0] — 2026-12-07
+Requested by **[@M2MTek](https://github.com/M2MTek)** in #134. Thank you!
+### Added
+- **Copy forum topics when forwarding** (#134). A forward route with source topic *All topics* and a group destination has a new *Copy topics* option. Each message then goes to the destination topic with the same name as its source topic; a topic the destination does not have yet is created on its first message. Every pair is remembered, so renamed topics, restarts and later backfills keep using the same destination topic, and two source topics with the same name get two destination topics. Messages from General go to General. It works for live messages and history backfills, with native forwards and uploads. The destination must be a group with Topics turned on, and the forwarding account must be allowed to create topics there. If a copied topic is deleted in the destination, the next retry creates it again.
+### Changed
+- Config: `autoForward.routes[].mirrorTopics`. See docs/CONFIGURATION.md.
+- Service worker cache version `v313000`.
 ## [3.12.0] — 2026-12-06
 Contributed by **[@chengnas](https://github.com/chengnas)** in #133. Thank you!
 ### Added

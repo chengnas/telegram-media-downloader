@@ -17,11 +17,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/botnick/telegram-media-downloader/core-service/internal/sqliteuri"
 )
 
 type Result struct {
@@ -79,7 +82,7 @@ func Verify(ctx context.Context, path string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("snapshot path is required")
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqliteuri.File(path, url.Values{"mode": {"ro"}}))
 	if err != nil {
 		return fmt.Errorf("open snapshot: %w", err)
 	}

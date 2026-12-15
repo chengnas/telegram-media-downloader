@@ -17,11 +17,12 @@ port to listen on and how to sit behind a proxy.
 |---|---|
 | **Settings → Telegram API** | `apiId` and `apiHash` from [my.telegram.org](https://my.telegram.org) |
 | **Settings → Accounts** | Telegram accounts (phone and login code, or a QR code scanned from the Telegram app; optional 2FA) |
-| **Settings → Downloads** | Concurrent downloads (1–50, the starting point of the [adaptive concurrency](#advanced-settings)), attempts per file (1–20, counting the first), bandwidth limit (0 = unlimited), skip duplicates, [folders for forum topics](#folders-for-forum-topics) (`download.folderLayout`) |
+| **Settings → Downloads** | Concurrent downloads (1–50, the starting point of the [adaptive concurrency](#advanced-settings)), attempts per file (1–20, counting the first), bandwidth limit (0 = unlimited), skip duplicates, [folders for forum topics](#folders-for-forum-topics) (`download.folderLayout`), [keep the computer awake](#keep-the-computer-awake) (`download.preventSleep`) |
 | **Settings → Downloads** (disk) | Library size cap (`maxTotalSize`) and **Auto-rotate when full**, see [disk rotation](#advanced-settings) |
 | **Settings** (other sections) | Proxy (SOCKS5, SOCKS4, HTTP, MTProxy), dashboard and guest passwords, share links, CSP and HTTPS policy, rescue mode, appearance |
+| **Settings → Dashboard** | Start page (`dashboard.startPage`: `viewer`, `groups`, `queue` or `last`), open chats as media or conversation (`dashboard.chatView`; a chat can override it with `defaultView`), your own sidebar folders (`dashboard.folders`: `[{id, name, chats: [chat ids]}]`, in display order), and defaults for chats added from now on (`newChatDefaults: {filters: {photos, videos, …}, archiveMessages}`; existing chats are not changed) |
 | **Settings → Forward protection** | Protect forwarded copies by default (`forwarding.protect`); a chat can override it |
-| **Chats → a chat** | Monitor on/off, media types, senders, forum topics and their folder layout (`folderLayout`), [Save all messages](#message-archive) (`archiveMessages`), [import an existing folder](#import-an-existing-collection), which account reads it, **Forward to** (routes and destinations, captions, protection, direct forward, scan route, forward account, delete after forward; see [Auto-forward](#auto-forward)) |
+| **Chats → a chat** | Monitor on/off, media types, senders, forum topics and their folder layout (`folderLayout`), [Save all messages](#message-archive) (`archiveMessages`), **Comments…** on a channel (adds its discussion group as a chat with `commentsOf: "<channel id>"`, so the channel's posts copied into the group are skipped), [import an existing folder](#import-an-existing-collection), which account reads it, **Forward to** (routes and destinations, captions, protection, direct forward, scan route, forward account, delete after forward; see [Auto-forward](#auto-forward)) |
 | **Maintenance** | Updates, database tools, logs, sessions, cluster pairing and sweep, seekbar previews, NSFW review |
 | **Safety & AI** | Face recognition and its sidecar, see [AI](AI.md) |
 | **Backup** | Destinations and schedules, see [Backup](BACKUP.md) |
@@ -33,6 +34,26 @@ kept as they are but have no effect.
 
 Files are saved as `<chat>/<type>/<file>` by default (`images`, `videos`,
 `documents`, `audio`, `stickers`, `gifs`). For forum groups,
+### Keep the computer awake
+
+*Since 3.14.0.* **Settings → Download → Keep the computer awake**
+(`download.preventSleep`) stops the computer from going to sleep. The
+server does it by itself, so the dashboard can be closed; the screen can
+still turn off.
+
+| Value | Effect |
+|---|---|
+| `off` (default) | The operating system's own sleep settings apply. |
+| `jobs` | No sleep while downloads are queued or running, a history backfill, import, archive move, backup upload or another background job runs, and for two minutes after. |
+| `always` | No sleep while the server runs. |
+
+It uses `SetThreadExecutionState` on Windows, `caffeinate` on macOS and
+`systemd-inhibit` (a logind *sleep* lock) on Linux. The hold ends when the
+server stops, even if it is killed. A Docker container cannot keep its host
+awake: set this on the host instead. A green cup in the dashboard header
+shows while the computer is kept awake; `GET /api/power/status` reports
+the mode, whether it is held, why, and any error.
+
 **Settings → Download → Folders for forum topics** (`download.folderLayout`)
 can add the topic to the path:
 
@@ -90,7 +111,10 @@ not only its media. It is off by default.
   `#/messages/<chat id>`. The page works offline: it reads only the local
   database and the downloaded files. It can search (any language, also
   Thai and Chinese without spaces), filter by forum topic, jump to the
-  message a reply quotes and open downloaded media in the viewer.
+  oldest or newest message or to a date, jump to the message a reply
+  quotes (loaded even when it is far away) and open downloaded media in
+  the viewer. *Show in conversation* in the media viewer opens the message
+  a file came from.
 - **Export:** HTML (one readable page) or JSON, oldest message first.
 - **Access:** admin only. Guests cannot read the archive.
 - **Removing it:** turning the switch off stops saving; messages already
@@ -150,6 +174,34 @@ oldest message in the library, so after an import use the full one.
 One import runs at a time. The scan result is kept in memory until *New
 scan* or a restart.
 
+### Message links
+
+*Re-index from disk* adds files it finds on disk to the library. When a
+file's name has no message number (`…_<message id>.<ext>`), its message is
+unknown and the entry gets a placeholder. Such a file has no *Show in
+conversation*, and a backfill does not recognise it, so it would download
+the file again.
+
+**Tools → Recovery → Message links** repairs those entries:
+
+1. Pick one chat, or all chats with unlinked files, and **Scan**. The chat
+   history is read (metadata only, nothing is downloaded) and each file is
+   matched like an import: a message number in the name, the same name and
+   size, a similar name and the same size, or only the same size (always
+   reviewed by you).
+2. The result lists files that were **matched**, files **to review** (pick
+   the message), **copies** of a file already in the library (its message
+   already has an entry; left as they are), files **not found on Telegram**
+   (deleted, no longer accessible, or from elsewhere) and chats whose history
+   could not be read.
+3. **Link** writes the message ID, Telegram media ID, size and forum topic
+   into the catalog. Files, folders, download history and archive locations
+   are not touched. The same scan also fills in Telegram details that older
+   entries with a known message lack, so backfills recognise them.
+
+Run it before a backfill of a chat that was reindexed. Ordinary backfills
+and rescans do not repair these entries themselves.
+
 ## Advanced settings
 
 These keys are stored in the same configuration. The `advanced.*` ones are
@@ -208,6 +260,7 @@ Each entry of `routes` has:
 | `sourceTopicId` | Forum topic of the source chat, or `0` for all topics. A route for the message's own topic wins; an all-topics route still applies to destinations that topic route does not cover. One destination per source topic. |
 | `destinationGroupId` | `me` (Saved Messages), `storage` (the "Telegram Downloader Storage" channel), a chat ID, `@username` or `t.me` link. A route without it is dropped. |
 | `destinationTopicId` | Forum topic to post into, `0` for none. |
+| `mirrorTopics` | `true` copies the source's topics: each message goes to the destination topic with the same name as its source topic, created on the first message when the destination has none. Each pair is remembered, so renames and restarts keep using it. Messages from General go to General. Needs `sourceTopicId` `0`, `destinationTopicId` `0` and a destination group with Topics turned on. Since 3.13.0. |
 | `captionMode` | `inherit` (use the chat's caption settings) or one of the modes above, with the same `captionBase`, `caption`, `regexPattern` and `regexReplacement` keys. |
 
 Any caption other than `source` normally needs an upload. With
@@ -229,6 +282,9 @@ ignored.
 | `TGDL_DOWNLOADS_DIR` | `<data>/downloads` | Put media on another disk. The database and thumbnails stay in the data folder. In Docker, also mount that path into the container. |
 | `PORT` | `3000` | HTTP and WebSocket port. |
 | `TGDL_BIND_HOST` | all interfaces | Literal IPv4/IPv6 address to listen on, e.g. `127.0.0.1` behind a reverse proxy on the same host. |
+| `TGDL_CONFIG` | see [Startup settings file](#startup-settings-file) | Path of the startup settings file. Only read from the environment. |
+| `TGDL_LOG_FILE` | unset (`<data>/logs/tgdl-server.log` with the tray icon) | Also append the server log to this file. Past 10 MB it is moved to `<file>.1` at the next start. |
+| `TGDL_TRAY` | `0` | `1` shows the notification-area icon on Windows (same as starting with `--tray`). Ignored elsewhere, with a warning. |
 | `TGDL_SESSION_TTL_DAYS` | `7` | Lifetime of a new dashboard sign-in, 1–3650 days. |
 | `TGDL_SECURE_COOKIES` | `0` | Set to `1` when the dashboard is served over HTTPS. |
 | `TGDL_RESTART_ON_EXIT` | detected | `1` when a supervisor starts the server again after it exits with code 75 (needed for *Restart now and restore* after a whole-app restore); `0` turns the button off. Docker/Podman, systemd and PM2 are detected. |
@@ -317,6 +373,57 @@ the `telegram-downloader` service.
 `TGDL_UID`, `TGDL_GID`, `SEEKBAR_SIDECAR_URL` and
 `BACKUP_WORKERS_PER_DEST` have no effect on the 3.x server. Leaving them in
 `.env` is harmless.
+
+## Startup settings file
+
+The server variables above can also be kept in a file, so `tgdl-server`
+starts by double-click, from a shortcut or at sign-in without a launcher
+script. Variables already set in the environment always win, so Docker,
+systemd, Scoop's `TGDL_DATA_DIR` and existing scripts behave as before.
+
+The first file found is used:
+
+1. the path in `TGDL_CONFIG`;
+2. `tgdl-server.env` next to the executable (portable folders);
+3. `tgdl-server/tgdl-server.env` in the user config folder:
+   `%APPDATA%` on Windows, `~/.config` on Linux,
+   `~/Library/Application Support` on macOS.
+
+Each line is `KEY=VALUE`; `#` starts a comment and values may be quoted.
+Only `TGDL_…` keys and `PORT` are accepted, so a typo stops the start
+instead of being ignored. Relative paths in `TGDL_DATA_DIR`,
+`TGDL_DOWNLOADS_DIR` and `TGDL_LOG_FILE` are relative to the file.
+
+```text
+tgdl-server config                      # show the file and its values
+tgdl-server config set TGDL_DATA_DIR=D:\tgdl\data PORT=3000 TGDL_TRAY=1
+tgdl-server config unset TGDL_TRAY
+tgdl-server config path
+```
+
+`config set` writes to the file in use, or creates the one in the user
+config folder. Restart the server to apply a change.
+
+## Windows notification-area icon
+
+With `TGDL_TRAY=1` (or `tgdl-server --tray`) the server shows an icon next
+to the clock. Its colour shows the state: green downloading, blue
+background work (backfills, forwards, backups, maintenance or a waiting
+queue), grey idle, orange paused, dark grey engine stopped, red engine
+error. Hover for the counts; the menu shows active and queued downloads,
+speed, backfills, forwards, backups, maintenance and keep-awake, and has:
+
+- Open dashboard, Download queue, History backfills, Downloads folder, Logs;
+- Pause / Resume downloads, Restart engine, Restart server;
+- **Start with Windows**: starts `tgdl-server --tray` when you sign in
+  (registry `HKCU\…\Run`; also `tgdl-server autostart on|off`);
+- Quit, which shuts the server down cleanly.
+
+When the server opened its own console window (double-click, shortcut,
+sign-in), the window is hidden and the log goes to
+`<data>/logs/tgdl-server.log` unless `TGDL_LOG_FILE` says otherwise. A
+server started from an open terminal keeps printing there. Without
+`TGDL_TRAY` nothing changes.
 
 ## Data folder
 

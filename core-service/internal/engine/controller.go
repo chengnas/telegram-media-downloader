@@ -102,6 +102,7 @@ type Controller struct {
 	received       atomic.Int64 // media bytes received by all workers
 	scaling        Scaling
 	archiver       MessageArchiver
+	jobObserver    JobObserver
 }
 
 // LiveRoute runs after filtering and before download enqueue. It must persist
@@ -421,6 +422,40 @@ func (s *DialogSession) ForumTopics(ctx context.Context, groupID string) ([]tele
 	return nil, fmt.Errorf("no connected account can read topics for this group: %w", errors.Join(failures...))
 }
 
+// CommentsChat finds, and with join also joins, the discussion group
+// holding a channel's comments, using the first account that can read the
+// channel.
+func (s *DialogSession) CommentsChat(ctx context.Context, channelID string, join bool) (telegram.CommentsChat, error) {
+	if err := ctx.Err(); err != nil {
+		return telegram.CommentsChat{}, err
+	}
+	var failures []error
+	for index, id := range s.run.ids {
+		account, ok := s.run.accounts[id].(interface {
+			CommentsChat(context.Context, string) (telegram.CommentsChat, error)
+			JoinComments(context.Context, string) (telegram.CommentsChat, error)
+		})
+		if !ok {
+			continue
+		}
+		var chat telegram.CommentsChat
+		var err error
+		if join {
+			chat, err = account.JoinComments(ctx, channelID)
+		} else {
+			chat, err = account.CommentsChat(ctx, channelID)
+		}
+		if err == nil || errors.Is(err, telegram.ErrNoComments) {
+			return chat, err
+		}
+		failures = append(failures, fmt.Errorf("account position %d: %w", index+1, err))
+	}
+	if len(failures) == 0 {
+		return telegram.CommentsChat{}, errors.New("no connected account can read comments")
+	}
+	return telegram.CommentsChat{}, errors.Join(failures...)
+}
+
 func (s *DialogSession) ChatAccount(ctx context.Context, accountID string) (telegram.ChatOperator, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -589,12 +624,23 @@ func (c *Controller) DismissJob(ctx context.Context, key string) (bool, error) {
 // keep its per-key "not applicable" answers without one round trip per
 // key. A batch cancel also stops the in-flight transport of any
 // processing row it cancelled, mirroring CancelJob.
-func (c *Controller) BatchJobs(ctx context.Context, action string, keys []string) (int, []string, error) {
-	run, err := c.queueRun()
-	if err != nil {
-		return 0, nil, err
+func (c *Controller) BatchJobs(ctx context.Context, action string, keys []string, priority int) (int, []string, error) {
+	// A priority batch only reorders the stored queue, so like SetPriority
+	// it works while the engine is stopped; every other action needs the
+	// running engine (a batch cancel also stops in-flight transports).
+	var run *running
+	if action == "priority" {
+		c.mu.Lock()
+		run = c.run
+		c.mu.Unlock()
+	} else {
+		var err error
+		run, err = c.queueRun()
+		if err != nil {
+			return 0, nil, err
+		}
 	}
-	matched, err := c.work.BatchJobs(ctx, action, keys)
+	matched, err := c.work.BatchJobs(ctx, action, keys, priority)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -610,7 +656,9 @@ func (c *Controller) BatchJobs(ctx context.Context, action string, keys []string
 			}
 		}
 	}
-	c.wake(run)
+	if run != nil {
+		c.wake(run)
+	}
 	applied := map[string]bool{}
 	for _, key := range matched {
 		applied[key] = true
@@ -1171,7 +1219,7 @@ func (c *Controller) worker(run *running, index int) {
 		idleDelay = time.Second
 		ctx, cancel := context.WithCancel(run.ctx)
 		ctx = WithOrigin(ctx, work.Origin)
-		progress := &transferStats{started: time.Now()}
+		progress := &transferStats{started: time.Now(), key: queueKey(work.GroupID, work.MessageID), size: work.FileSize}
 		run.mu.Lock()
 		run.active[work.ID] = cancel
 		run.activeOrigin[work.ID] = work.Origin
@@ -1180,6 +1228,7 @@ func (c *Controller) worker(run *running, index int) {
 		}
 		run.progress[work.ID] = progress
 		run.mu.Unlock()
+		c.emitJob("download_start", workPayload(work))
 		current, err := c.work.IsCurrent(ctx, work)
 		if err == nil && !current {
 			cancel()
@@ -1282,6 +1331,7 @@ func (c *Controller) worker(run *running, index int) {
 			run.cancel(fmt.Errorf("finish work: %w", finishErr))
 			return
 		}
+		c.emitFinished(work, err, wasCancelled || flooded || !retry.IsZero())
 	}
 }
 

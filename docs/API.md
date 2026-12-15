@@ -105,6 +105,8 @@ curl -b jar http://localhost:3000/api/stats
 |---|---|---|---|
 | `GET` | `/api/dialogs` | Admin | Chats the accounts can see. Works without starting the monitor. If one account or folder fails, the chats that did load are returned with `incomplete: true`. |
 | `GET` | `/api/dialogs/{id}/topics` | Admin | Forum topics of a group, `{topics: [...]}`. |
+| `GET` | `/api/dialogs/{id}/comments` | Admin | The discussion group holding a channel's comments, `{comments: {id, name, username?, member}}`; `404 {error: "no_comments"}` when comments are off. |
+| `POST` | `/api/dialogs/{id}/comments/join` | Admin | Joins that discussion group with the first account that can read the channel; same reply. Add it with `PUT /api/groups/{commentsId}` and `commentsOf: "<channel id>"`, which skips the channel's posts copied into the group. |
 | `GET` | `/api/groups` | Guest | Configured chats with download counts and access state. |
 | `PUT` | `/api/groups/{id}` | Admin | Save one chat's settings. |
 | `GET` | `/api/groups/{id}/stats` | Guest | Per-chat statistics. |
@@ -149,6 +151,22 @@ WebSocket event.
 | `POST` | `/api/import/cancel` | Admin | Stop the running scan or import. |
 | `DELETE` | `/api/import` | Admin | Discard the finished scan. |
 
+### Message links
+
+Catalog entries without their Telegram message (a file added by
+*Re-index from disk* whose name has no message number gets a negative
+placeholder `message_id`). Tools → Recovery → *Message links*. One scan at a
+time; progress is also sent as the `relink_progress` WebSocket event. Only
+catalog fields change; files, paths and history stay as they are.
+
+| Method | Path | Access | Notes |
+|---|---|---|---|
+| `GET` | `/api/maintenance/relink` | Admin | `unlinked` (entries without a message, stories excluded), the `job` (`state`: `scanning`, `ready`, `applying`, `done`, `error`, `cancelled`; `chats` with `state`, `error`, `messagesScanned`; `fillable`; `applied`), `counts` (`matched`, `review`, `duplicate`, `not_found`, `unscanned`, `linked`) and, when not running, `entries` (first 1000, each with `downloadId`, `groupId`, `name`, `size`, `path`, `status`, `method`, `message` or `candidates`). |
+| `POST` | `/api/maintenance/relink/scan` | Admin | Body `{groupId}`; empty scans every chat with unlinked entries. Reads each chat's history (metadata only) and matches with the import matcher. `409` while a relink runs. |
+| `POST` | `/api/maintenance/relink/apply` | Admin | Body `{matched, skip, picks, fill}`: `matched: true` links every confident match except the `skip` download IDs; `picks` is `[{downloadId, messageId}]` for reviewed entries; `fill: true` also fills in `telegram_media_*` and the topic on linked entries that lack them. A message that already has its own entry is skipped. |
+| `POST` | `/api/maintenance/relink/cancel` | Admin | Stop the running scan or apply. |
+| `DELETE` | `/api/maintenance/relink` | Admin | Discard the finished scan. |
+
 ### Message archive
 
 Saved text of chats with `archiveMessages` on (see
@@ -156,7 +174,7 @@ Saved text of chats with `archiveMessages` on (see
 
 | Method | Path | Access | Notes |
 |---|---|---|---|
-| `GET` | `/api/chats/{id}/messages` | Admin | Saved messages, oldest first in the page. Query: `limit` (1–200, default 60), `before` / `after` (message ID), `topic` (forum topic ID), `q` (search text). Returns `messages`, `hasOlder`, `hasNewer`, `total`, `deleted`, `firstDate`, `lastDate`, `enabled` and the chat's `topics`. Each message carries its `media` (downloaded files with `id`, `fullPath`, `type`, `storage`) and a short `reply` preview. |
+| `GET` | `/api/chats/{id}/messages` | Admin | Saved messages, oldest first in the page. Query: `limit` (1–200, default 60), `before` / `after` (message ID), `topic` (forum topic ID), `q` (search text). Jump instead of paging with `around=<message id>` (page centred on it), `date=<unix seconds>` (first message at or after it) or `oldest=1`; these add `jump: {anchor, found}`, where `found` is false when that message was never saved. Returns `messages`, `hasOlder`, `hasNewer`, `total`, `deleted`, `firstDate`, `lastDate`, `enabled` and the chat's `topics`. Each message carries its `media` (downloaded files with `id`, `fullPath`, `type`, `storage`) and a short `reply` preview. |
 | `GET` | `/api/chats/{id}/messages/export?format=json\|html` | Admin | Download the whole archive of one chat, oldest first. |
 
 ## Downloads and library
@@ -165,7 +183,7 @@ Saved text of chats with `archiveMessages` on (see
 |---|---|---|---|
 | `GET` | `/api/stats` | Guest | Library totals for the dashboard header. |
 | `GET` | `/api/downloads` | Guest | Downloads overview. |
-| `GET` | `/api/downloads/all` | Guest | Paged list of all downloads (gallery). |
+| `GET` | `/api/downloads/all` | Guest | Paged list of all downloads (gallery). Local items other than stories carry `messageLink`: `linked` with `messageId`, or `unlinked` when the entry has no Telegram message yet (see [Message links](#message-links)). |
 | `GET` | `/api/downloads/search` | Guest | Search downloads. |
 | `GET` | `/api/downloads/{id}` | Guest | Downloads of one chat (`{id}` is the chat ID). |
 | `POST` | `/api/downloads/{id}/pin` | Admin | Pin or unpin one download. |
@@ -190,12 +208,13 @@ Saved text of chats with `archiveMessages` on (see
 
 | Method | Path | Access | Notes |
 |---|---|---|---|
-| `GET` | `/api/queue/snapshot` | Guest | Current download queue. For an admin session it also carries `forwardQueue`, the first page of the [forward queue](#forward-queue). |
+| `GET` | `/api/queue/snapshot` | Guest | Current download queue. `queued` lists the next 1000 jobs in the order the engine will start them; each carries `queuePos` (1 = next) and `priority` (`1` high, `0` normal, `-1` low). For an admin session it also carries `forwardQueue`, the first page of the [forward queue](#forward-queue). |
 | `POST` | `/api/queue/{key}/pause` | Admin | Pause one item. |
 | `POST` | `/api/queue/{key}/resume` | Admin | Resume one item. |
 | `POST` | `/api/queue/{key}/cancel` | Admin | Cancel one item. |
 | `POST` | `/api/queue/{key}/retry` | Admin | Retry one failed item. |
-| `POST` | `/api/queue/batch` | Admin | Apply one action to several items. |
+| `POST` | `/api/queue/{key}/priority` | Admin | `{"priority":"high"\|"normal"\|"low"}`. Changes when a queued item starts; a running download continues. Works while the engine is stopped. |
+| `POST` | `/api/queue/batch` | Admin | Apply one action to several items: `{"keys":[…],"action":"pause"\|"resume"\|"cancel"\|"retry"\|"dismiss"\|"priority"}`, with `"priority":"high"\|"normal"\|"low"` for `priority`. |
 | `POST` | `/api/queue/download/pause` | Admin | Pause the download queue only. |
 | `POST` | `/api/queue/download/resume` | Admin | Resume the download queue. |
 | `POST` | `/api/queue/pause-all` | Admin | Pause everything, the forward queue included. |
@@ -206,6 +225,23 @@ Saved text of chats with `archiveMessages` on (see
 | `GET` | `/api/jobs` | Admin | Background jobs on the durable work queue. |
 | `GET` | `/api/jobs/{id}` | Admin | One job. |
 | `POST` | `/api/jobs/{id}/cancel` | Admin | Cancel a job. |
+
+### Download order
+
+The engine starts queued jobs in this order of groups: self-destructing
+media, jobs set to high priority, live and explicit requests, history
+backfill, jobs set to low priority. Inside each group,
+`download.schedule` in `POST /api/config` decides:
+
+| Field | Values | Default |
+|---|---|---|
+| `policy` | `order` (queue order), `smallest`, `largest`, `threshold` (files below `thresholdMB` first) | `order` |
+| `thresholdMB` | number above 0 | `50` |
+| `maxWaitMin` | 0–10080. With a size policy, a job that has waited longer starts first, oldest first. `0` turns this off. | `120` |
+
+A change applies to jobs already queued; running downloads continue. Priority
+and schedule changes send `queue_changed` with `op` `priority`, `schedule` or
+`batch` (`action: "priority"`); reload the snapshot for the new order.
 
 ## Forward queue
 
@@ -508,11 +544,13 @@ Connect to `ws://<host>:3000/ws` (or `wss://` behind TLS). An upgrade on `/` is 
 
 - The socket is **server-push only**. Anything the client sends is read and ignored.
 - The server pings every 30 seconds and drops the connection after 90 seconds without a pong. The socket closes when its session expires or is revoked (logout, password change, *Revoke all sessions*). Socket traffic does not extend the session.
+- Events are not replayed. A client that reconnects, or wants to be sure it missed nothing, reads `GET /api/queue/snapshot` again; the dashboard does this after every reconnect and every 30 seconds while the Queue page is open.
 - Each message is one JSON object with a `type`. Most events carry their data in `payload`, as in `{"type": "...", "payload": {...}}`. Some, mainly progress events, put their fields directly beside `type`.
 
 | Area | Event types |
 |---|---|
 | Downloads & queue | `download_complete`, `queue_changed`, `stats_update`, `stats_push`, `file_deleted`, `bulk_delete`, `download_pinned`, `downloads_pinned` |
+| Download jobs (`payload` uses the row shape of `GET /api/queue/snapshot`) | `download_start` (a worker picked the job up), `download_progress` (`{key, received, total, progress, bps, eta}` for every running job, once a second), `download_requeued` (`{key}`: back in the queue after a retry, flood wait or cancelled attempt), `download_finished` (`{key}`: the attempt ended successfully; `download_complete` carries the file when there is one), `download_skipped` (`{key}`: filtered out), `download_error` (`{job, error}`: failed for good) |
 | Monitor | `monitor_state`, `monitor_status_push`, `resync_dialogs_progress`/`_done`, `restart_monitor_progress`/`_done` |
 | Chats | `groups_refreshed`, `groups_refresh_info_progress`/`_done`, `groups_refresh_photos_progress`/`_done`, `chat_access_changed`, `chat_access_recheck_progress`/`_done`, `chat_leave_batch_progress`/`_done`, `group_files_deleted`, `group_purged`, `group_purge_progress`/`_done` |
 | History backfill | `history_progress`, `history_done`, `history_error`, `history_cancelled`, `history_cancelling`, `history_deleted`, `history_cleared` |
