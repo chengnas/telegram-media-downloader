@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Changed
-- Merged upstream v3.13.0–v3.20.1 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- Merged upstream v3.13.0–v3.20.2 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -45,6 +45,12 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+## [3.20.2] — 2026-12-15
+Thanks to **[@jwzong](https://github.com/jwzong)** for the detailed diagnosis in #146.
+### Fixed
+- **Every download failed with "publish media file: invalid argument" on some NAS storage** (#146). Since 3.0.0 a finished file is moved into place with a Linux option that refuses to overwrite an existing file. Some filesystems (older ZFS, as on ZSpace NAS, and some FUSE and network mounts) reject that option itself, so every download was thrown away at the last step. When the option is rejected, a file is now published with a hard link, which refuses an existing name just as safely, and the temporary name is then removed. Storage without hard links falls back to checking that the name is free and then a plain move. Backup restores use the same path. macOS volumes that reject the equivalent option get the same fallback.
+### Changed
+- Service worker cache version `v320200`.
 
 ## [3.20.1] — 2026-12-15
 Thanks to **[@sampotter123](https://github.com/sampotter123)** for the report in #145.
