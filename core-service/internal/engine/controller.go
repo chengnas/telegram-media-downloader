@@ -103,6 +103,7 @@ type Controller struct {
 	scaling        Scaling
 	archiver       MessageArchiver
 	jobObserver    JobObserver
+	disk           diskGuard // free-space pause of new claims (#147)
 }
 
 // LiveRoute runs after filtering and before download enqueue. It must persist
@@ -1198,6 +1199,17 @@ func (c *Controller) worker(run *running, index int) {
 			}
 			continue
 		}
+		if !c.disk.allow() {
+			// Low disk space: leave the jobs pending; the guard re-measures
+			// and resumes on its own (#147).
+			select {
+			case <-run.ctx.Done():
+				return
+			case <-run.wake:
+			case <-time.After(time.Second):
+			}
+			continue
+		}
 		work, err := c.work.Claim(run.ctx, run.unthrottled(), time.Now(), !run.observing.Load())
 		if err != nil {
 			if run.ctx.Err() == nil {
@@ -1304,7 +1316,7 @@ func (c *Controller) worker(run *running, index int) {
 		run.mu.Unlock()
 		finishCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		retry := time.Time{}
-		flooded := false
+		refunded := false
 		if d, ok := tgerr.AsFloodWait(err); ok && !wasCancelled {
 			// Telegram asked this account to wait: reschedule after the wait
 			// without spending one of the item's retry attempts. The wait
@@ -1316,22 +1328,28 @@ func (c *Controller) worker(run *running, index int) {
 			case addErr != nil:
 				// The budget write failed; reschedule as before so a
 				// transient DB error cannot turn a FloodWait into a failure.
-				retry, flooded = time.Now().Add(d+time.Second), true
+				retry, refunded = time.Now().Add(d+time.Second), true
 			case total > maxTotalFloodWait:
 				err = fmt.Errorf("telegram flood wait exceeded %s total (%s this time, %s accumulated): %w", maxTotalFloodWait, d, total, err)
 			default:
-				retry, flooded = time.Now().Add(d+time.Second), true
+				retry, refunded = time.Now().Add(d+time.Second), true
 			}
+		} else if err != nil && !wasCancelled && IsDiskFull(err) {
+			// The disk is full, not the job broken: put it back in the
+			// queue with its attempt refunded and pause new claims until
+			// there is room again (#147).
+			c.disk.markFull(work.FileSize)
+			refunded = true
 		} else if err != nil && !errors.Is(err, errFiltered) && !wasCancelled && work.Attempts < run.maxAttempts {
 			retry = time.Now().Add(time.Second * time.Duration(1<<min(work.Attempts-1, 8)))
 		}
-		finishErr := c.work.Finish(finishCtx, work, err, wasCancelled || flooded, retry)
+		finishErr := c.work.Finish(finishCtx, work, err, wasCancelled || refunded, retry)
 		stop()
 		if finishErr != nil {
 			run.cancel(fmt.Errorf("finish work: %w", finishErr))
 			return
 		}
-		c.emitFinished(work, err, wasCancelled || flooded || !retry.IsZero())
+		c.emitFinished(work, err, wasCancelled || refunded || !retry.IsZero())
 	}
 }
 
@@ -1366,7 +1384,7 @@ func (c *Controller) scale(run *running, s Scaling) {
 		select {
 		case <-run.ctx.Done():
 			return
-		case <-tick.C:
+		case <-time.After(time.Second):
 		}
 		target := int(run.target.Load())
 		if len(run.unthrottled()) < len(run.ids) {

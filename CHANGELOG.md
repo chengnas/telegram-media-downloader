@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Changed
-- Merged upstream v3.13.0–v3.20.2 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- Merged upstream v3.13.0–v3.21.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -45,6 +45,25 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+
+## [3.21.0] — 2026-12-17
+Requested by **[@sampotter123](https://github.com/sampotter123)** in #147 and #148. Thank you!
+### Fixed
+- **Failed downloads disappeared from the Queue** (#147). The Queue page only kept the 100 most recently finished jobs, so an older failure dropped out of the **Failed** list although it was still in the database. The Failed list now holds every failed job (older ones load as you scroll), and the chip counts are the real totals.
+- **A full disk used up a download's attempts in seconds** (#147). A download that fails because the disk is full now goes back to the queue without spending an attempt, and the queue pauses until there is room.
+- **A backfill did not retry downloads that had failed** (#147). Every backfill mode now queues the chat's failed downloads again; **Rescan** also re-checks completed ones.
+### Added
+- **Low-disk pause** (#147): new setting *Minimum free disk space* (`download.minFreeGB`, default 1 GB, 0 = off). Below it no new download starts; the queue continues by itself once space is back. The Queue page shows a banner with the free space, **Check again** and **Resume anyway**.
+- **Download order on the Queue page** (#147): queue order, smallest first, largest first or small files first, changing which file the downloader starts next, separate from *Sort by*, which only sorts the list.
+- **Backfill options** (#147), the same in a chat's Backfill dialog and on the Backfill page: mode (*Pull older*, *Catch up*, *Rescan*), count or all, a date range, and *Start from message* (a message ID or t.me link). Settings → Advanced has the default mode (`advanced.history.defaultMode`); a run can pick another without changing it.
+- **Download processing history** (#147): filters by result, search by file, chat or message ID, dates, **Retry** per entry and **Retry selected**, and links to the chat and to the message.
+- **Telegram actions on files and messages** (#147), in the gallery menu, the viewer and the conversation view: **Open in Telegram**, **Copy Telegram link**, **Verify local file**, **Download from Telegram** and **Redownload from Telegram**. The conversation view shows a download button on media that isn't saved. Downloads land on the message's existing entry (pins and tags stay, no duplicates). Redownload checks the file first and only fetches it again when it is missing, empty, the wrong size or fails its stored checksum. *Download original* still saves the local file through the browser.
+- **New-content badges in the sidebar** (#148): counts of messages, photos, videos, audio and files that arrived since you last opened a chat. Settings → Dashboard chooses one total, a count per type, both, or off. **New only** filters the sidebar; **Mark as seen** and **Mark all as seen** clear them. Kept by the server, so they survive restarts and match across browsers; Telegram's read status is never touched. After the upgrade, everything already in the library counts as seen.
+- API: `GET /api/queue/finished`, `GET /api/queue/disk`, `POST /api/queue/disk/recheck`, `GET /api/history/defaults`, `POST /api/maintenance/processing-history/retry`, `POST /api/messages/download`, `POST /api/downloads/{id}/verify`, `GET /api/chats/unseen`, `POST /api/chats/{id}/seen`, `POST /api/chats/seen-all`; WebSocket `queue_disk_status` and `unseen_changed`; `telegramLink` on gallery items and archived messages. See [docs/API.md](docs/API.md).
+### Changed
+- `POST /api/history` rejects an unknown `mode` with 400 instead of treating it as *Pull older*, and accepts `startFrom` (message ID or t.me link).
+- Service worker cache version `v321000`.
+
 ## [3.20.2] — 2026-12-15
 Thanks to **[@jwzong](https://github.com/jwzong)** for the detailed diagnosis in #146.
 ### Fixed
