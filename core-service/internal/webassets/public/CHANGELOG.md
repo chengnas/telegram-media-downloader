@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Changed
-- Merged upstream v3.13.0–v3.21.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- Merged upstream v3.13.0–v3.21.1 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -45,6 +45,16 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+## [3.21.1] — 2026-12-18
+Thanks to **[@kyseong00](https://github.com/kyseong00)** for the detailed report and logs in #149.
+### Fixed
+- **Downloads sat at 0% and backfills stopped with "wait for reconnect: context deadline exceeded"** (#149). Files were fetched through Telegram's regular addresses, where downloads of one account are held to a few MiB/s and answered with `FLOOD_WAIT`, on 12 connections that Telegram's servers closed under load. Files now come from Telegram's media-only addresses for files, as the official apps do, on 4 connections carrying 4 part requests each. Where those addresses cannot be opened, downloads use the regular ones. A request that dies with its connection, including one whose answer was lost after Telegram acknowledged it, is sent again on another connection.
+- **A part that got no answer held its download forever** (#149). One try of one part now gives up after 90 seconds and the part is asked again.
+- **A backfill stopped for minutes when one page was lost with its connection** (#149). The page is now asked again up to 6 times over about two minutes before the run stops and its automatic retry takes over.
+### Changed
+- Telegram client library gotd/td updated from v0.166.1 to v0.180.0.
+- New environment variable `TGDL_FILE_DC=regular` downloads through the regular addresses as before, in case a network or proxy cannot reach the media-only ones.
+- Service worker cache version `v321100`.
 
 ## [3.21.0] — 2026-12-17
 Requested by **[@sampotter123](https://github.com/sampotter123)** in #147 and #148. Thank you!
