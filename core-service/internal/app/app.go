@@ -126,6 +126,7 @@ type App struct {
 	clusterSockets       *clusterSockets
 	clusterSweep         clusterSweepState
 	loginRL              *rateLimiter
+	loginGlobalRL        *rateLimiter
 	handler              http.Handler
 	configMu             sync.Mutex
 	monitorMu            sync.RWMutex // guards monitorCfg and peerID; keyed on the stored kv value
@@ -275,7 +276,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		ttl = 7 * 24 * time.Hour
 	}
 	read := dbread.NewHandler(filepath.Join(cfg.DataDir, "db.sqlite"), nil)
-	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), dailySnapshotStatus: maintenanceIdleStatus("dbDailySnapshot"), nsfw: newNSFWRuntime(), catalogCache: newGenCache(catalogBytesTTL), diskUsageCache: newGenCache(diskUsageTTL)}
+	a := &App{db: db, sessions: auth.NewSessionStore(db.Writer, cookie, ttl), hub: ws.NewHub(64), read: read, config: auth.ConfigStore{DB: db.Writer}, jobs: jobs.NewTracker(), dataDir: cfg.DataDir, loginRL: newRateLimiter(10, 15*time.Minute), loginGlobalRL: newRateLimiter(100, 15*time.Minute), setupRL: newRateLimiter(20, 15*time.Minute), secureCookies: cfg.SecureCookies, output: cfg.Output, resetTokens: make(map[string]time.Time), dedupLastScan: map[string]any{}, dedupScanStatus: dedupIdleStatus("dedupScan"), dedupDeleteStatus: dedupIdleStatus("dedupDelete"), leaveBatchStatus: dedupIdleStatus("chatLeaveBatch"), updateStatus: dedupIdleStatus("autoUpdate"), faststartStatus: faststartIdleStatus(), faststartLastRun: map[string]any{}, thumbBuildStatus: thumbsIdleStatus("thumbsBuild"), thumbRebuildStatus: thumbsIdleStatus("thumbsRebuild"), dbIntegrityStatus: maintenanceIdleStatus("dbIntegrity"), filesVerifyStatus: maintenanceIdleStatus("filesVerify"), reindexStatus: maintenanceIdleStatus("reindex"), vacuumStatus: maintenanceIdleStatus("dbVacuum"), dailySnapshotStatus: maintenanceIdleStatus("dbDailySnapshot"), nsfw: newNSFWRuntime(), catalogCache: newGenCache(catalogBytesTTL), diskUsageCache: newGenCache(diskUsageTTL)}
 	a.gateForwards = cfg.RequireMonitorForwards
 	a.restart = cfg.Restart
 	// bootID tells the dashboard that a restart has finished.
@@ -329,7 +330,11 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.handleHealth)
 	mux.HandleFunc("GET /api/auth_check", a.handleAuthCheck)
-	mux.Handle("POST /api/login", a.loginRL.middleware(http.HandlerFunc(a.handleLogin)))
+	// The global limiter caps wrong passwords even if client addresses are
+	// forged or rotated; the per-client limiter still stops one noisy caller.
+	// Password reset keeps only the per-client limit (its token is random), so
+	// an admin can still recover while someone is guessing.
+	mux.Handle("POST /api/login", a.loginRL.middleware(a.loginGlobalRL.failedLoginMiddleware(http.HandlerFunc(a.handleLogin))))
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
 	mux.Handle("POST /api/auth/setup", a.setupRL.middleware(http.HandlerFunc(a.handleSetup)))
 	mux.Handle("POST /api/auth/change-password", a.loginRL.middleware(a.requireAdmin(http.HandlerFunc(a.handleChangePassword))))

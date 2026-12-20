@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Changed
-- Merged upstream v3.13.0–v3.21.1 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- Merged upstream v3.13.0–v3.22.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -45,11 +45,47 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+## [3.22.0] — 2026-12-19
+Thanks to **[@vibe-coder-swaroop](https://github.com/vibe-coder-swaroop)** for #150 and #151.
+### Added
+- **Backfill from the first message** (#151). A new backfill mode, **From the first message**, starts at the chat's first message and moves forward, so files are queued (and forwarded) in the order they were posted. It sits next to Pull older, Catch up and Rescan in the backfill sheet and on the Backfill page, and can be the default under **Settings → Advanced → Default backfill mode**. With **Start from message** it begins at that message and goes newer. It takes no date window; when it is only the saved default, a run with dates goes the usual way. API: `mode: "from-first"`.
+### Changed
+- **Forward retries** (#150). A failing forward is now tried 5 times instead of 3, after 2 s, 10 s, 45 s and 3 min, so a short network or Telegram outage no longer uses up every try within seconds. A `FLOOD_WAIT` still waits the time Telegram asks for and does not use up a try.
+- **Forwarding with a single account** (#150). When only one Telegram account is connected and a chat has no forward account chosen, that account forwards. Manual forwards no longer stop with "select a forward account" in that case.
+### Security
+- **Wrong passwords are also capped for all clients together** (#151): 100 per 15 minutes, on top of 10 attempts per client. A client that forges `X-Forwarded-For` or rotates addresses can no longer get around the password limit. Successful logins and password reset do not count toward it.
+- **Stronger password hashing** (#151). New passwords use scrypt N=2^15, r=8, p=3 (OWASP's guidance) instead of N=2^14, p=1. The admin password hash is upgraded the next time the admin logs in; nothing to do. Stored hashes keep working as before.
+- **Docker: private files stay private** (#151). On start the container makes `secret.key`, `config.json`, the database files, `sessions/` and `backups/` readable by the app user only. Media folders keep their wider permissions, and `data/watchtower/` stays readable for the updater.
+- GitHub Actions are pinned to commit SHAs, and a weekly `govulncheck` report runs on the Go dependencies (#151).
+- seekbar-service: go-chi/chi updated to v5.4.0.
+### Changed
+- Service worker cache version `v322000`.
+
+## [3.21.3] — 2026-12-18
+### Added
+- **Download route setting** (#149), under **Settings → Downloads** (`download.route`):
+  - *Automatic* (default) uses Telegram's file servers and moves an account to the regular servers for 30 minutes when they stop answering.
+  - *Telegram file servers only* never switches.
+  - *Regular servers* downloads as before 3.21.1.
+
+  It applies on save to downloads that start afterwards, so Docker and Portainer users no longer need an environment variable. `TGDL_FILE_DC` now accepts `auto`, `media` or `regular` and overrides the setting.
+### Changed
+- Service worker cache version `v321300`.
+
+## [3.21.2] — 2026-12-18
+Follow-up to #149.
+### Fixed
+- **A network or proxy that blocks Telegram's media-only addresses could hold downloads for a long time** (3.21.1). The library opens those connections only when a request goes out, so the fallback to the regular addresses never triggered. tgdl now watches the media-only route per account and datacenter. A request gets two minutes for the route's first answer. When two requests in a row get no answer while nothing else comes back on that route either, that account downloads from that datacenter through the regular addresses for 30 minutes, including the files already running, and then tries the media-only route again. A network that resets every media-only connection counts the same way. A slow line that keeps answering other parts, and connections the media servers close now and then under load, do not count.
+- **A part whose connection was closed more than 6 times in a row failed its whole download.** It is now asked again up to 20 times, as gotd's own downloader does.
+- **A request could be dropped as stalled while it was only waiting** (3.21.1). The stall limit (now 5 minutes, a last resort: the library detects dead connections itself) starts when the request goes out. Waiting for a free connection or for a `FLOOD_WAIT` to pass, even one that starts during the request, no longer counts, so slow connections and busy queues are not cut off.
+### Changed
+- Service worker cache version `v321200`.
+
 ## [3.21.1] — 2026-12-18
 Thanks to **[@kyseong00](https://github.com/kyseong00)** for the detailed report and logs in #149.
 ### Fixed
 - **Downloads sat at 0% and backfills stopped with "wait for reconnect: context deadline exceeded"** (#149). Files were fetched through Telegram's regular addresses, where downloads of one account are held to a few MiB/s and answered with `FLOOD_WAIT`, on 12 connections that Telegram's servers closed under load. Files now come from Telegram's media-only addresses for files, as the official apps do, on 4 connections carrying 4 part requests each. Where those addresses cannot be opened, downloads use the regular ones. A request that dies with its connection, including one whose answer was lost after Telegram acknowledged it, is sent again on another connection.
-- **A part that got no answer held its download forever** (#149). One try of one part now gives up after 90 seconds and the part is asked again.
+- **A part that got no answer held its download forever** (#149). A try that gets no answer is now dropped and the part asked again.
 - **A backfill stopped for minutes when one page was lost with its connection** (#149). The page is now asked again up to 6 times over about two minutes before the run stops and its automatic retry takes over.
 ### Changed
 - Telegram client library gotd/td updated from v0.166.1 to v0.180.0.
