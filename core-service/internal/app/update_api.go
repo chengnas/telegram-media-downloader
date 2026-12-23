@@ -63,11 +63,11 @@ func (a *App) handleReleaseUpdateProtection(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer unlock()
-	if err := os.Remove(filepath.Join(dir, updateSnapshotProtection)); err != nil && !os.IsNotExist(err) {
+	if err := a.releaseUpdateSnapshotsLocked(r.Context(), dir); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Cannot release backup protection: "+err.Error())
 		return
 	}
-	a.logf("WARNING: administrator manually released update backup protection after confirming updates stopped")
+	a.logf("WARNING: administrator manually released update backup protection and rotated old backups after confirming updates stopped")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -599,7 +599,7 @@ func updateSnapshotStatus(dir string) (updateBackupProtectionStatus, error) {
 }
 
 func updateSnapshotProtectionMessage(dir string) string {
-	return fmt.Sprintf("Update state may be unknown; automatic snapshot pruning is skipped to preserve rollback files. Updates can continue until the protected backup capacity limit is reached. To resume retention, stop all dashboard instances and Watchtower, confirm no update is running and no retained snapshot is needed for rollback, then remove %q and restart the services.", filepath.Join(dir, updateSnapshotProtection))
+	return fmt.Sprintf("Update state may be unknown; automatic snapshot pruning is skipped to preserve rollback files (protection marker %q). Updates can continue until the protected backup capacity limit is reached. To resume retention, stop Watchtower and all other dashboard instances, confirm no update is running and older snapshots are no longer needed for rollback, then as administrator POST /api/update/backup-protection/release with X-Confirm-Update-Stopped: yes. This verifies the newest backup and rotates old backups under lock before removing protection; deleting the marker alone does not restore capacity.", filepath.Join(dir, updateSnapshotProtection))
 }
 
 // The caller holds the snapshot directory lock. Sync both the marker and its
@@ -617,6 +617,114 @@ func protectUpdateSnapshots(dir string) error {
 		return err
 	}
 	return errors.Join(d.Sync(), d.Close())
+}
+
+// releaseUpdateSnapshotsLocked is only called after an administrator confirms
+// that all updates have stopped. Keep the durable marker until rotation succeeds:
+// a failed cleanup must never silently re-enable automatic pruning.
+func (a *App) releaseUpdateSnapshotsLocked(ctx context.Context, dir string) error {
+	return a.releaseUpdateSnapshotsWithRemoveLocked(ctx, dir, os.Remove)
+}
+
+func (a *App) releaseUpdateSnapshotsWithRemoveLocked(ctx context.Context, dir string, remove func(string) error) error {
+	if err := protectUpdateSnapshots(dir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	sizes := make(map[string]int64)
+	for _, entry := range entries {
+		if !updateSnapshotName.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		names = append(names, entry.Name())
+		sizes[entry.Name()] = info.Size()
+	}
+	sortUpdateSnapshotNames(names)
+	if len(names) > 0 {
+		if err := verifyUpdateSnapshot(ctx, filepath.Join(dir, names[0])); err != nil {
+			return fmt.Errorf("verify newest retained snapshot: %w", err)
+		}
+	}
+	// Reserve both a count slot and enough bytes for the next live DB snapshot,
+	// even when UPDATE_BACKUP_KEEP is configured above the protected limits.
+	var pages, pageSize int64
+	if err := a.db.Writer.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pages); err != nil {
+		return err
+	}
+	if err := a.db.Writer.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+		return err
+	}
+	if pages < 0 || pageSize <= 0 || pages > updateProtectedBytesLimit/pageSize {
+		return errors.New("live database exceeds update backup capacity")
+	}
+	budget := updateProtectedBytesLimit - pages*pageSize
+	if len(names) > 0 && sizes[names[0]] > budget {
+		return errors.New("newest snapshot leaves insufficient capacity for the next update")
+	}
+	keep := min(envInt("UPDATE_BACKUP_KEEP", 5), updateProtectedSnapshotLimit-1)
+	var removeErrs []error
+	for _, name := range names {
+		if keep > 0 && sizes[name] <= budget {
+			keep--
+			budget -= sizes[name]
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, fmt.Errorf("remove snapshot %s: %w", name, err))
+		}
+	}
+	if err := errors.Join(removeErrs...); err != nil {
+		return err
+	}
+	// Persist deletions before releasing protection. On any failure the caller
+	// receives an error and can retry explicit recovery safely.
+	if err := syncUpdateSnapshotDir(dir); err != nil {
+		return err
+	}
+	if err := remove(filepath.Join(dir, updateSnapshotProtection)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := syncUpdateSnapshotDir(dir); err != nil {
+		return errors.Join(err, protectUpdateSnapshots(dir))
+	}
+	return nil
+}
+
+func syncUpdateSnapshotDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+func sortUpdateSnapshotNames(names []string) {
+	sort.Slice(names, func(i, j int) bool {
+		const prefix = "db-pre-update-"
+		si, sj := names[i][len(prefix):len(prefix)+15], names[j][len(prefix):len(prefix)+15]
+		if si != sj {
+			return si > sj
+		}
+		oi, oj := updateOrderedSnapshotName.MatchString(names[i]), updateOrderedSnapshotName.MatchString(names[j])
+		if oi != oj {
+			return oi
+		}
+		return names[i] > names[j]
+	})
 }
 
 // pruneUpdateSnapshots retains the newest backups and any explicitly protected
@@ -641,20 +749,7 @@ func pruneUpdateSnapshotsWithRemove(dir string, remove func(string) error, prote
 			names = append(names, entry.Name())
 		}
 	}
-	sort.Slice(names, func(i, j int) bool {
-		// Legacy names have only second precision; within that second, place
-		// ordered names first and retain a deterministic order among legacy names.
-		const prefix = "db-pre-update-"
-		si, sj := names[i][len(prefix):len(prefix)+15], names[j][len(prefix):len(prefix)+15]
-		if si != sj {
-			return si > sj
-		}
-		oi, oj := updateOrderedSnapshotName.MatchString(names[i]), updateOrderedSnapshotName.MatchString(names[j])
-		if oi != oj {
-			return oi
-		}
-		return names[i] > names[j]
-	})
+	sortUpdateSnapshotNames(names)
 	keep := envInt("UPDATE_BACKUP_KEEP", 5)
 	protectedNames := make(map[string]bool)
 	for _, path := range protected {

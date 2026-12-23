@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/telegram"
@@ -179,21 +178,33 @@ func (l *Library) Ingest(ctx context.Context, item Item, client Client) (Record,
 	if client == nil {
 		return Record{}, errors.New("Telegram download client is unavailable")
 	}
-	relative, err := l.destination(item)
+	relative, err := l.resumeDestination(ctx, item)
 	if err != nil {
 		return Record{}, err
+	}
+	if relative == "" {
+		relative, err = l.destination(item)
+		if err != nil {
+			return Record{}, err
+		}
 	}
 	payload, err := json.Marshal(item)
 	if err != nil {
 		return Record{}, err
 	}
-	if _, err = l.writer.ExecContext(ctx, `INSERT INTO tgdl_ingest_files(path,item,generation) VALUES(?,?,?)`, filepath.ToSlash(relative), string(payload), item.generation); err != nil {
+	if _, err = l.writer.ExecContext(ctx, `INSERT INTO tgdl_ingest_files(path,item,generation) VALUES(?,?,?)
+        ON CONFLICT(path) DO UPDATE SET item=excluded.item,generation=excluded.generation,sha256=''`, filepath.ToSlash(relative), string(payload), item.generation); err != nil {
 		return Record{}, err
 	}
 	digest := sha256.New()
 	// The per-transfer handoff owns exactly one identity; the durable library
 	// owns all cross-message coalescing and does not retain this temporary map.
-	m := NewManager(hashClient{client, digest}, telegram.NewDedupIndex())
+	hashed := hashClient{client, digest}
+	var wrapped Client = hashed
+	if supportsOffset(client) {
+		wrapped = offsetHashClient{hashed, client.(OffsetClient)}
+	}
+	m := NewManager(wrapped, telegram.NewDedupIndex())
 	// originalSum is the hash of Telegram's bytes when relabelling changed
 	// the file; older library copies of the same upload carry that hash.
 	var originalSum string
@@ -218,10 +229,8 @@ func (l *Library) Ingest(ctx context.Context, item Item, client Client) (Record,
 	defer root.Close()
 	path, err := m.DownloadInRoot(ctx, item.Identity, root, relative)
 	if err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_, cleanupErr := l.writer.ExecContext(cleanupCtx, `DELETE FROM tgdl_ingest_files WHERE path=?`, filepath.ToSlash(relative))
-		return Record{}, errors.Join(err, cleanupErr)
+		// Keep the durable association with the partial file for retries.
+		return Record{}, err
 	}
 	f, info, err := l.open(relative)
 	if err != nil {
@@ -337,12 +346,13 @@ func (c hashClient) Download(ctx context.Context, id telegram.MediaIdentity, w i
 // DownloadFrom resumes a transfer from offset, hashing only the resumed
 // suffix: the retained prefix is hashed separately via HashPrefix before
 // this runs, so the digest still covers the whole file.
-func (c hashClient) DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error {
-	oc, ok := c.Client.(OffsetClient)
-	if !ok {
-		return errors.New("Telegram download client does not support resuming")
-	}
-	return oc.DownloadFrom(ctx, id, offset, io.MultiWriter(w, c.digest))
+type offsetHashClient struct {
+	hashClient
+	offsetClient OffsetClient
+}
+
+func (c offsetHashClient) DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error {
+	return c.offsetClient.DownloadFrom(ctx, id, offset, io.MultiWriter(w, c.digest))
 }
 
 // HashPrefix hashes bytes already written to a retained .part file.
@@ -404,6 +414,40 @@ func GroupFolder(id, name string) string {
 		name = id
 	}
 	return safeComponent(name)
+}
+
+// resumeDestination only adopts the preceding generation of the same message
+// and exact media identity. Display names and folder layouts may have changed.
+func (l *Library) resumeDestination(ctx context.Context, item Item) (string, error) {
+	var path string
+	err := l.reader.QueryRowContext(ctx, `SELECT path FROM tgdl_ingest_files
+        WHERE generation=? AND json_extract(item,'$.GroupID')=? AND json_extract(item,'$.MessageID')=?
+          AND json_extract(item,'$.Identity.Kind')=? AND json_extract(item,'$.Identity.ID')=?
+          AND json_extract(item,'$.Identity.Size')=? LIMIT 1`,
+		item.generation-1, item.GroupID, item.MessageID, item.Identity.Kind, item.Identity.ID, item.Identity.Size).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	// Published files belong to recovery, not the transfer path.
+	if f, _, err := l.open(path); err == nil {
+		f.Close()
+		return "", nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	part := filepath.Join(filepath.Dir(path), partName(filepath.Base(path)))
+	f, _, err := l.open(part)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	f.Close()
+	return path, nil
 }
 
 func (l *Library) destination(item Item) (string, error) {

@@ -29,6 +29,24 @@ type OffsetClient interface {
 	DownloadFrom(ctx context.Context, id telegram.MediaIdentity, offset int64, w io.Writer) error
 }
 
+// OffsetCapability is optionally implemented by adapters whose method set
+// includes DownloadFrom but whose underlying transport may not support it.
+// False opts out of resuming; true still requires OffsetClient. Clients that
+// implement OffsetClient alone retain their existing resume contract.
+type OffsetCapability interface {
+	SupportsOffset() bool
+}
+
+func supportsOffset(client Client) bool {
+	if _, ok := client.(OffsetClient); !ok {
+		return false
+	}
+	if capability, ok := client.(OffsetCapability); ok {
+		return capability.SupportsOffset()
+	}
+	return true
+}
+
 // PrefixHasher is optionally implemented alongside OffsetClient by a Client
 // wrapper that hashes the streamed bytes (library.hashClient): it hashes
 // bytes already present in a retained .part file, so a resumed transfer
@@ -164,9 +182,8 @@ func (m *Manager) transfer(ctx context.Context, identity telegram.MediaIdentity,
 	tmpName := partName(finalName)
 	// Keep a previous attempt's .part file instead of deleting it: opening
 	// the file without O_EXCL lets the next attempt resume from the bytes
-	// already on disk instead of re-downloading the whole file. Destinations
-	// are derived from the media identity in every caller, so a .part at
-	// this path always belongs to this transfer.
+	// already on disk instead of re-downloading the whole file. Callers must
+	// keep a destination associated with exactly one media identity.
 	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("create partial file: %w", err)
@@ -182,11 +199,11 @@ func (m *Manager) transfer(ctx context.Context, identity telegram.MediaIdentity,
 	// in which case the network is skipped entirely below.
 	resume := false
 	if offset > 0 && offset < identity.Size {
-		if _, ok := m.Client.(OffsetClient); ok {
+		if supportsOffset(m.Client) {
 			resume = true
 		}
 	}
-	if resume {
+	if resume || (offset > 0 && offset == identity.Size) {
 		// The hash wrapper must see the retained prefix, or the recorded
 		// digest would only cover the resumed suffix.
 		if hasher, ok := m.Client.(PrefixHasher); ok {

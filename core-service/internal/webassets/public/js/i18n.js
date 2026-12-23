@@ -38,12 +38,14 @@ function detect() {
 async function load(lang) {
     const cached = _dictCache.get(lang);
     if (cached) return cached;
+    let complete = true;
     const read = async (name) => {
         try {
             const res = await fetch(`/locales/${encodeURIComponent(name)}.json?v=${CACHE_BUSTER}`);
             if (!res.ok) throw new Error('not found');
             return await res.json();
         } catch {
+            complete = false;
             return {};
         }
     };
@@ -54,7 +56,9 @@ async function load(lang) {
         lang === FALLBACK ? Promise.resolve({}) : read(lang),
     ]);
     const merged = lang === FALLBACK ? english : { ...english, ...other };
-    _dictCache.set(lang, merged);
+    // A partial fallback is useful now, but must not make a temporary
+    // network or locale error permanent for this page's lifetime.
+    if (complete) _dictCache.set(lang, merged);
     return merged;
 }
 

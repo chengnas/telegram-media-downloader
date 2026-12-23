@@ -16,7 +16,7 @@ import (
 // become history rows so a jobs-only pool (no live monitor) claims them and
 // backfill backpressure counts them. It returns how many rows were requeued.
 func RequeueFailedTx(ctx context.Context, tx *sql.Tx, groupID string) (int, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,error=NULL,
+	result, err := tx.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,flood_wait_ms=0,error=NULL,
 		origin=CASE WHEN origin='live' THEN 'history' ELSE origin END,updated_at=?
 		WHERE group_id=? AND status='failed' AND length(body)>0`, time.Now().UnixMilli(), groupID)
 	if err != nil {
@@ -40,7 +40,7 @@ func FailedTx(ctx context.Context, tx *sql.Tx, groupID string, messageID int64) 
 // the engine is stopped. Like RequeueFailedTx a live row becomes a history
 // row, so the jobs-only pool started for manual work claims it.
 func RetryFailed(ctx context.Context, db *sql.DB, groupID string, messageID int64) (bool, error) {
-	result, err := db.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,error=NULL,
+	result, err := db.ExecContext(ctx, `UPDATE tgdl_work SET status='pending',paused=0,claim_generation=NULL,attempts=0,retry_at=0,flood_wait_ms=0,error=NULL,
 		origin=CASE WHEN origin='live' THEN 'history' ELSE origin END,updated_at=?
 		WHERE group_id=? AND message_id=? AND status='failed' AND length(body)>0`, time.Now().UnixMilli(), groupID, messageID)
 	if err != nil {

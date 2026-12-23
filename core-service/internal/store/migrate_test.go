@@ -136,6 +136,53 @@ func TestOpenCreatesMissingDataDirectory(t *testing.T) {
 	defer db.Reader.Close()
 }
 
+func TestOpenLegacyNoneDoesNotRebuildDatabase(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	legacy, err := sql.Open("sqlite", filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA auto_vacuum=NONE`,
+		`CREATE TABLE legacy_payload (data BLOB)`,
+		`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2500) INSERT INTO legacy_payload SELECT zeroblob(4096) FROM n`,
+		`DELETE FROM legacy_payload`,
+		`INSERT INTO legacy_payload VALUES ('keep me')`,
+	} {
+		if _, err := legacy.Exec(stmt); err != nil {
+			legacy.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		db, err := Open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mode, free int
+		var kept string
+		if err := db.Writer.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Writer.QueryRow(`PRAGMA freelist_count`).Scan(&free); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Reader.QueryRow(`SELECT data FROM legacy_payload`).Scan(&kept); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if mode != 0 || free < 1000 || kept != "keep me" {
+			t.Fatalf("startup rebuilt/changed legacy DB: mode=%d freelist=%d data=%q", mode, free, kept)
+		}
+	}
+}
+
 func TestEveryPooledConnectionHasRequiredSettings(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, filepath.Join(t.TempDir(), "data % # with spaces"))

@@ -81,9 +81,10 @@ func sqliteDSN(path string) string {
 	q.Add("_pragma", "synchronous(NORMAL)")
 	// Per-connection cache and WAL limits (see configure): a 64 MiB page
 	// cache, checkpoint the WAL after ~4 MiB of frames, and never let the
-	// -wal file grow past 64 MiB. auto_vacuum lives here too: configure's
-	// multi-statement Exec only reliably applies its first statement, so
-	// persistent pragmas must be set per connection.
+	// -wal file grow past 64 MiB. auto_vacuum is a persistent database
+	// setting, requested here before a new database creates any tables.
+	// Existing NONE databases require an operator-scheduled full VACUUM;
+	// this request alone does not upgrade their on-disk layout.
 	q.Add("_pragma", "cache_size(-64000)")
 	q.Add("_pragma", "wal_autocheckpoint(1000)")
 	q.Add("_pragma", "journal_size_limit(67108864)")
@@ -98,10 +99,13 @@ func configure(ctx context.Context, db *sql.DB) error {
 	// as a single statement (it returns a row), and its value is verified
 	// because a database that cannot switch to WAL (read-only file, a
 	// network filesystem that refuses it) must fail startup loudly.
-	// auto_vacuum=INCREMENTAL is set per connection by the DSN; on a
-	// database created before this release it only takes effect after the
-	// next VACUUM, which the daily snapshot loop performs via
-	// incremental_vacuum once the freelist is large enough.
+	// The DSN requests auto_vacuum=INCREMENTAL for new databases. Existing
+	// NONE databases remain NONE: incremental_vacuum cannot create pointer
+	// maps or substitute for a full VACUUM. Never rebuild a production DB
+	// automatically at startup; the daily loop reports maintenanceRequired
+	// until an operator schedules PRAGMA auto_vacuum=INCREMENTAL; VACUUM
+	// with adequate downtime and disk space. VACUUM INTO only rebuilds the
+	// snapshot, not the live database.
 	var mode string
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
 		return fmt.Errorf("configure sqlite: %w", err)

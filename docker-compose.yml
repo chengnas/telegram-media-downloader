@@ -51,7 +51,7 @@ services:
       # Small hosts (see .env.example). Empty keeps the built-in defaults.
       # Default is ~75% of the 8g container limit below; if TGDL_MEM_LIMIT
       # changes, set GOMEMLIMIT to ~75% of the new limit.
-      - GOMEMLIMIT=${GOMEMLIMIT:-6g}
+      - GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
       - TGDL_DOWNLOAD_THREADS=${TGDL_DOWNLOAD_THREADS:-}
       - FASTSTART_CONCURRENCY=${FASTSTART_CONCURRENCY:-}
     labels:

@@ -275,8 +275,16 @@ func (c AttachmentClient) Download(ctx context.Context, id MediaIdentity, w io.W
 	return c.Source.DownloadMedia(ctx, c.Media, w)
 }
 
-// DownloadFrom resumes a transfer from offset. The transport must support
-// it; otherwise the manager falls back to a full re-download.
+// SupportsOffset reports the source's actual capability, rather than the
+// adapter's method set. Download managers must query this before retaining a
+// prefix for DownloadFrom; unsupported transports need a full re-download.
+func (c AttachmentClient) SupportsOffset() bool {
+	_, ok := c.Source.(MediaDownloaderOffset)
+	return ok
+}
+
+// DownloadFrom resumes a transfer from offset. Callers must check
+// SupportsOffset first; transport errors are returned without fallback.
 func (c AttachmentClient) DownloadFrom(ctx context.Context, id MediaIdentity, offset int64, w io.Writer) error {
 	if c.Source == nil {
 		return errors.New("Telegram media transport unavailable")

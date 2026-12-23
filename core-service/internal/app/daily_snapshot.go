@@ -68,6 +68,10 @@ func (a *App) runDailySnapshot(ctx context.Context) {
 // than a day (or there is none). It is a no-op otherwise, so a restart
 // never produces a duplicate.
 func (a *App) maybeDailySnapshot(ctx context.Context) {
+	a.maybeDailySnapshotWithVerify(ctx, backup.Verify)
+}
+
+func (a *App) maybeDailySnapshotWithVerify(ctx context.Context, verify func(context.Context, string) error) {
 	cfg, err := a.config.Load(ctx)
 	if err != nil {
 		return
@@ -87,13 +91,31 @@ func (a *App) maybeDailySnapshot(ctx context.Context) {
 	started := time.Now()
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	result, runErr := backup.Snapshot(runCtx, a.db.Writer, dir, dailySnapshotLabel)
+	// Keep unverified copies out of the daily namespace: a verification
+	// failure (or a crash before verification) must not suppress hourly
+	// retries or allow pruning to remove the last known-good backup.
+	var result backup.Result
+	var runErr error
 	verified := false
 	pruned := 0
-	if runErr == nil {
-		if runErr = backup.Verify(runCtx, result.Path); runErr == nil {
-			verified = true
-			pruned, runErr = backup.PruneSnapshots(dir, dailySnapshotLabel, set.retain)
+	if runErr = os.MkdirAll(dir, 0o700); runErr == nil {
+		var pending string
+		pending, runErr = os.MkdirTemp(dir, ".daily-pending-")
+		if runErr == nil {
+			defer os.RemoveAll(pending)
+			result, runErr = backup.Snapshot(runCtx, a.db.Writer, pending, dailySnapshotLabel)
+			if runErr == nil {
+				runErr = verify(runCtx, result.Path)
+			}
+			if runErr == nil {
+				verified = true
+				published := filepath.Join(dir, filepath.Base(result.Path))
+				runErr = os.Rename(result.Path, published)
+				if runErr == nil {
+					result.Path = published
+					pruned, runErr = backup.PruneSnapshots(dir, dailySnapshotLabel, set.retain)
+				}
+			}
 		}
 	}
 	// Low-traffic vacuum: after the snapshot, while the server is already
@@ -137,9 +159,9 @@ func latestDailySnapshot(dir string) (time.Time, error) {
 // maybeAutoVacuum reclaims freelist pages with PRAGMA incremental_vacuum
 // when the freelist is large (at least 1000 pages, ~4 MiB). It holds the
 // single writer connection for one bounded statement and returns the page
-// counts so the snapshot status records what was reclaimed. Databases
-// created before auto_vacuum=INCREMENTAL was configured report an error
-// here until their next full VACUUM; that is expected and non-fatal.
+// counts so the snapshot status records what was reclaimed. Legacy NONE
+// databases are skipped with an explicit maintenance-required status: only an
+// operator-scheduled full VACUUM can enable pointer maps, never this loop.
 func (a *App) maybeAutoVacuum(ctx context.Context) (map[string]any, error) {
 	conn, err := a.db.Writer.Conn(ctx)
 	if err != nil {
@@ -156,10 +178,19 @@ func (a *App) maybeAutoVacuum(ctx context.Context) (map[string]any, error) {
 	if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
 		return nil, err
 	}
-	if freelist < 1000 {
-		return map[string]any{"attempted": false, "freelistPages": freelist, "reclaimedPages": 0}, nil
+	var autoVacuum int
+	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return nil, err
 	}
-	if _, err := conn.ExecContext(ctx, `PRAGMA incremental_vacuum(?)`, freelist); err != nil {
+	if autoVacuum != 2 {
+		return map[string]any{"attempted": false, "autoVacuum": autoVacuum, "freelistPages": freelist, "reclaimedPages": 0, "maintenanceRequired": autoVacuum == 0, "reason": "auto_vacuum_not_incremental"}, nil
+	}
+	if freelist < 1000 {
+		return map[string]any{"attempted": false, "autoVacuum": autoVacuum, "reason": "freelist_below_threshold", "freelistPages": freelist, "reclaimedPages": 0}, nil
+	}
+	// PRAGMA does not accept SQL bind parameters. Use a fixed page budget
+	// rather than reclaiming an unbounded legacy freelist in one write lock.
+	if _, err := conn.ExecContext(ctx, `PRAGMA incremental_vacuum(1000)`); err != nil {
 		return nil, err
 	}
 	var afterPages int64
@@ -167,7 +198,7 @@ func (a *App) maybeAutoVacuum(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	reclaimed := max(int64(0), pageCount-afterPages)
-	return map[string]any{"attempted": true, "freelistPages": freelist, "beforePages": pageCount, "afterPages": afterPages, "reclaimedPages": reclaimed, "reclaimedBytes": reclaimed * pageSize}, nil
+	return map[string]any{"attempted": true, "autoVacuum": autoVacuum, "pageBudget": 1000, "freelistPages": freelist, "beforePages": pageCount, "afterPages": afterPages, "reclaimedPages": reclaimed, "reclaimedBytes": reclaimed * pageSize}, nil
 }
 
 func (a *App) recordDailySnapshot(set dailySnapshotSettings, started time.Time, result backup.Result, verified bool, pruned int, vacuum map[string]any, runErr error) {
@@ -188,6 +219,7 @@ func (a *App) recordDailySnapshot(set dailySnapshotSettings, started time.Time, 
 	status["durationMs"] = time.Since(started).Milliseconds()
 	status["nextRunAt"] = time.Now().Add(dailySnapshotInterval).UnixMilli()
 	if runErr != nil {
+		status["nextRunAt"] = time.Now().Add(time.Hour).UnixMilli()
 		status["stage"] = "error"
 		status["error"] = runErr.Error()
 		status["failures"] = failures + 1

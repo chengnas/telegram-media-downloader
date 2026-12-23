@@ -65,6 +65,172 @@ func TestReleaseUpdateBackupProtectionRequiresAdminAndConfirmation(t *testing.T)
 	}
 }
 
+func TestReleaseUpdateProtectionRestoresUpdateCapacity(t *testing.T) {
+	for _, capacity := range []string{"count", "bytes"} {
+		t.Run(capacity, func(t *testing.T) {
+			t.Setenv("UPDATE_BACKUP_KEEP", "500") // Even excessive retention must leave room for another update.
+			var triggers atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					triggers.Add(1)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("WATCHTOWER_URL", server.URL)
+			t.Setenv("WATCHTOWER_HTTP_API_TOKEN", "token")
+			saved := inDocker
+			inDocker = func() bool { return true }
+			defer func() { inDocker = saved }()
+			a, _ := socketTestApp(t)
+			backup, err := a.snapshotForUpdate(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			newest := backup["path"].(string)
+			dir := filepath.Dir(newest)
+			if err := protectUpdateSnapshots(dir); err != nil {
+				t.Fatal(err)
+			}
+			if capacity == "count" {
+				for i := 0; i < updateProtectedSnapshotLimit+5; i++ {
+					if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("db-pre-update-20000101-000000-%04x.sqlite", i)), []byte("old"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				path := filepath.Join(dir, "db-pre-update-20000101-000000.sqlite")
+				f, err := os.Create(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = f.Truncate(updateProtectedBytesLimit)
+				closeErr := f.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("sparse backup: %v, %v", err, closeErr)
+				}
+			}
+			_, err = a.runAutoUpdate(context.Background())
+			var ue *updateError
+			if !errors.As(err, &ue) || ue.code != "BACKUP_CAPACITY" {
+				t.Fatalf("full capacity: %v", err)
+			}
+			if triggers.Load() != 0 {
+				t.Fatal("triggered while full")
+			}
+			r := httptest.NewRequest("POST", "/api/update/backup-protection/release", nil)
+			r.Header.Set("X-Confirm-Update-Stopped", "yes")
+			w := httptest.NewRecorder()
+			a.handleReleaseUpdateProtection(w, r)
+			if w.Code != 200 {
+				t.Fatalf("release: %d %s", w.Code, w.Body.String())
+			}
+			status, err := updateSnapshotStatus(dir)
+			if err != nil || status.Protected || status.Count >= updateProtectedSnapshotLimit || status.Bytes >= updateProtectedBytesLimit {
+				t.Fatalf("release capacity: %+v, %v", status, err)
+			}
+			if err := verifyUpdateSnapshot(context.Background(), newest); err != nil {
+				t.Fatalf("newest lost: %v", err)
+			}
+			if _, err := a.runAutoUpdate(context.Background()); err != nil {
+				t.Fatalf("update after release: %v", err)
+			}
+			if triggers.Load() != 1 {
+				t.Fatalf("triggers=%d", triggers.Load())
+			}
+		})
+	}
+}
+
+func TestReleaseUpdateProtectionCleanupFailureKeepsProtection(t *testing.T) {
+	for _, failure := range []string{"snapshot", "marker"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("UPDATE_BACKUP_KEEP", "1")
+			a, _ := socketTestApp(t)
+			backup, err := a.snapshotForUpdate(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			newest := backup["path"].(string)
+			dir := filepath.Dir(newest)
+			old := filepath.Join(dir, "db-pre-update-20000101-000000.sqlite")
+			if err := os.WriteFile(old, []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := protectUpdateSnapshots(dir); err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := lockUpdateSnapshots(context.Background(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			injected := errors.New("injected cleanup failure")
+			err = a.releaseUpdateSnapshotsWithRemoveLocked(context.Background(), dir, func(path string) error {
+				if _, err := os.Stat(filepath.Join(dir, updateSnapshotProtection)); err != nil {
+					t.Fatalf("protection released before cleanup: %v", err)
+				}
+				if (failure == "snapshot" && path == old) || (failure == "marker" && filepath.Base(path) == updateSnapshotProtection) {
+					return injected
+				}
+				return os.Remove(path)
+			})
+			if !errors.Is(err, injected) {
+				t.Fatalf("cleanup error not returned: %v", err)
+			}
+			status, err := updateSnapshotStatus(dir)
+			if err != nil || !status.Protected {
+				t.Fatalf("protection lost: %+v, %v", status, err)
+			}
+			if err := verifyUpdateSnapshot(context.Background(), newest); err != nil {
+				t.Fatalf("newest lost: %v", err)
+			}
+			if err := pruneUpdateSnapshots(dir); err != nil {
+				t.Fatal(err)
+			}
+			if failure == "snapshot" {
+				if _, err := os.Stat(old); err != nil {
+					t.Fatalf("automatic prune removed protected backup: %v", err)
+				}
+			}
+			if err := a.releaseUpdateSnapshotsLocked(context.Background(), dir); err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			status, err = updateSnapshotStatus(dir)
+			if err != nil || status.Protected || status.Count != 1 {
+				t.Fatalf("retry did not complete rotation: %+v, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestReleaseUpdateProtectionRefusesUnverifiedNewest(t *testing.T) {
+	t.Setenv("UPDATE_BACKUP_KEEP", "1")
+	a, _ := socketTestApp(t)
+	backup, err := a.snapshotForUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(backup["path"].(string))
+	bad := filepath.Join(dir, "db-pre-update-20990101-000000.sqlite")
+	if err := os.WriteFile(bad, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := protectUpdateSnapshots(dir); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/api/update/backup-protection/release", nil)
+	r.Header.Set("X-Confirm-Update-Stopped", "yes")
+	w := httptest.NewRecorder()
+	a.handleReleaseUpdateProtection(w, r)
+	if w.Code != 500 {
+		t.Fatalf("release accepted corrupt newest: %d %s", w.Code, w.Body.String())
+	}
+	status, err := updateSnapshotStatus(dir)
+	if err != nil || !status.Protected || status.Count != 2 {
+		t.Fatalf("backups changed: %+v, %v", status, err)
+	}
+}
+
 func TestOneClickUpdateSnapshotsAndTriggersWatchtower(t *testing.T) {
 	var pings, triggers atomic.Int64
 	watchtower := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

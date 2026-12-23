@@ -29,6 +29,6 @@
   <Config Name="PUID" Target="PUID" Default="99" Description="User the app runs as and owns its files (99 = nobody)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Description="Group the app runs as (100 = users)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
   <Config Name="TRUST_PROXY" Target="TRUST_PROXY" Default="" Description="Set to 1 behind one reverse proxy (SWAG, NPM, Traefik); empty when exposed directly" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
-  <Config Name="GOMEMLIMIT" Target="GOMEMLIMIT" Default="6g" Description="Go soft heap limit, ~75% of the 8g container memory limit above. Raise or lower it with the memory limit." Type="Variable" Display="advanced" Required="false" Mask="false">6g</Config>
+  <Config Name="GOMEMLIMIT" Target="GOMEMLIMIT" Default="6GiB" Description="Go soft heap limit, ~75% of the 8g container memory limit above. Raise or lower it with the memory limit." Type="Variable" Display="advanced" Required="false" Mask="false">6GiB</Config>
   <Config Name="TGDL_SECURE_COOKIES" Target="TGDL_SECURE_COOKIES" Default="0" Description="1 when served over HTTPS" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
 </Container>

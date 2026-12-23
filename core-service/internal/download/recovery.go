@@ -13,8 +13,8 @@ import (
 
 // Recover must run once before accepting new transfers. A synced, published
 // file is verified and cataloged without network I/O. Incomplete transfers
-// remain the responsibility of the persistent work queue; their partial files
-// are removed so the next attempt starts from a known state.
+// remain the responsibility of the persistent work queue; their journal and
+// partial files are retained so the next attempt can resume the same transfer.
 func (l *Library) Recover(ctx context.Context) error {
 	rows, err := l.reader.QueryContext(ctx, `SELECT path,item,sha256,generation FROM tgdl_ingest_files`)
 	if err != nil {
@@ -77,6 +77,9 @@ func (l *Library) Recover(ctx context.Context) error {
 		f, info, openErr := l.open(p.path)
 		if openErr != nil && !os.IsNotExist(openErr) {
 			return openErr
+		}
+		if os.IsNotExist(openErr) {
+			continue
 		}
 		if openErr == nil {
 			beforeStamp, err := fileFingerprint(f, info)
