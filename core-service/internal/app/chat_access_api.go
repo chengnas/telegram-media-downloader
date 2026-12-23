@@ -437,7 +437,7 @@ func (a *App) handleFollowMigration(w http.ResponseWriter, r *http.Request) {
 				"gifs": filters["gifs"], "stickers": filters["stickers"],
 			}
 		}
-		for _, key := range []string{"filters", "autoForward", "trackUsers", "topics", "rescueMode", "rescueRetentionHours", "monitorAccount", "forwardAccount", "ownerPeerId", "backupPeerId", "folderLayout", "archiveMessages", "commentsOf"} {
+		for _, key := range []string{"filters", "autoForward", "trackUsers", "topics", "rescueMode", "rescueRetentionHours", "monitorAccount", "forwardAccount", "ownerPeerId", "backupPeerId", "folderLayout", "archiveMessages", "commentsOf", "completed", "completedAt"} {
 			if key == "filters" {
 				continue
 			}
@@ -447,7 +447,7 @@ func (a *App) handleFollowMigration(w http.ResponseWriter, r *http.Request) {
 		}
 		groups, _ := config["groups"].([]any)
 		config["groups"] = append(groups, target)
-	} else if old["enabled"] != false {
+	} else if old["enabled"] != false && !chatCompleted(target) {
 		target["enabled"] = true
 	}
 	old["enabled"] = false

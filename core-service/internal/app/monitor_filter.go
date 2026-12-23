@@ -22,6 +22,7 @@ type monitorGroup struct {
 	name           string
 	enabled        bool
 	suspended      bool
+	completed      bool
 	monitorAccount string
 	ownerPeerID    string
 	commentsOf     string
@@ -66,7 +67,7 @@ func newMonitorConfig(cfg map[string]any) *monitorConfig {
 		}
 		mg := &monitorGroup{
 			id: id, name: toString(g["name"]),
-			enabled: g["enabled"] == true, suspended: g["suspended"] == true,
+			enabled: g["enabled"] == true, suspended: g["suspended"] == true, completed: g["completed"] == true,
 			monitorAccount: toString(g["monitorAccount"]), ownerPeerID: toString(g["ownerPeerId"]), commentsOf: toString(g["commentsOf"]),
 		}
 		if filters, ok := g["filters"].(map[string]any); ok {
@@ -194,7 +195,7 @@ func (a *App) monitorFilterSnapshot(ctx context.Context, mc *monitorConfig, acco
 	if group == nil {
 		group = mc.groups[rawID]
 	}
-	if group == nil || (!group.enabled && engine.Origin(ctx) != "history" && engine.Origin(ctx) != "url" && engine.Origin(ctx) != "stories") || group.suspended {
+	if group == nil || (!group.enabled && engine.Origin(ctx) != "history" && engine.Origin(ctx) != "url" && engine.Origin(ctx) != "stories") || group.suspended || group.completed {
 		return engine.Target{}, false, nil
 	}
 	if group.monitorAccount != "" && group.monitorAccount != accountID {

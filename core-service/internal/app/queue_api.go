@@ -197,6 +197,15 @@ func (a *App) handleQueuePriority(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleQueueRetry(w http.ResponseWriter, r *http.Request) {
+	// A completed chat's failed rows stay failed (#156): retrying them would
+	// only turn them into skipped rows and lose them.
+	if done, err := a.queueKeyCompleted(r.Context(), queueKey(r)); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if done {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": errChatCompleted.Error(), "code": chatCompletedCode})
+		return
+	}
 	ok, err := a.monitor.RetryJob(r.Context(), queueKey(r))
 	if err != nil {
 		writeQueueError(w, err)
@@ -211,7 +220,12 @@ func (a *App) handleQueueRetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleQueueRetryAll(w http.ResponseWriter, r *http.Request) {
-	retried, err := a.monitor.RetryAll(r.Context())
+	cfg, err := a.config.Load(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	retried, err := a.monitor.RetryAll(r.Context(), completedGroupIDs(cfg)...)
 	if err != nil {
 		writeQueueError(w, err)
 		return
@@ -264,6 +278,7 @@ func (a *App) handleQueueBatch(w http.ResponseWriter, r *http.Request) {
 	keys := make([]string, 0, len(body.Keys))
 	failed := make([]map[string]any, 0)
 	seen := map[string]bool{}
+	var retryCfg map[string]any // loaded once, for "retry"
 	for _, raw := range body.Keys {
 		key := strings.TrimSpace(toString(raw))
 		if key == "" {
@@ -272,6 +287,21 @@ func (a *App) handleQueueBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		if seen[key] {
 			continue
+		}
+		if body.Action == "retry" {
+			if retryCfg == nil {
+				cfg, err := a.config.Load(r.Context())
+				if err != nil {
+					writeQueueError(w, err)
+					return
+				}
+				retryCfg = cfg
+			}
+			if chatCompleted(configuredGroupByID(retryCfg, queueKeyGroup(key))) {
+				seen[key] = true
+				failed = append(failed, map[string]any{"key": key, "reason": errChatCompleted.Error(), "code": chatCompletedCode})
+				continue
+			}
 		}
 		seen[key] = true
 		keys = append(keys, key)

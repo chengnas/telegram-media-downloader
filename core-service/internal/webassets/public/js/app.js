@@ -46,7 +46,7 @@ import {
     renderRowSkeletons,
     renderGallerySkeletons,
 } from './components.js';
-import { formatRelativeTime, formatDuration } from './utils.js';
+import { formatRelativeTime, formatDuration, parseServerTime } from './utils.js';
 import { attachPullToRefresh } from './gestures.js';
 import {
     setupGallerySelect,
@@ -72,6 +72,7 @@ import {
     applyToDOM as applyI18n,
     t as i18nT,
     tf as i18nTf,
+    onLanguageChange,
 } from './i18n.js';
 import * as Fonts from './fonts.js';
 import { showQueuePage, initQueue } from './queue.js';
@@ -1076,6 +1077,17 @@ async function init() {
     // Initialise i18n + the language picker. The fall-through is English so
     // a missing-key during a translation roll-out still renders something.
     await initI18n();
+    // The sidebar's section names and pills are built in JS, not tagged
+    // with data-i18n: rebuild it when the language changes.
+    // Only once it has been drawn: before the chats load it would show the
+    // "No groups yet" placeholder.
+    const rebuildSidebar = () => {
+        if (renderGroupsList._lastHtml == null) return;
+        renderGroupsList._lastHtml = null;
+        renderGroupsList();
+    };
+    onLanguageChange(rebuildSidebar);
+    rebuildSidebar();
     startReloadWatch();
     const langSelect = document.getElementById('setting-language');
     if (langSelect) {
@@ -1610,6 +1622,15 @@ const _SIDEBAR_SECTIONS = [
     // "Other" so it isn't confused with the custom folders (#143).
     { key: 'folder', icon: 'ri-folder-3-line', label: 'Other', labelKey: 'sidebar.section.folder' },
 ];
+// Chats marked "Backup completed" (#156) leave the sections above and wait
+// here, collapsed until the operator opens it.
+const _SIDEBAR_COMPLETED = { key: 'completed', icon: 'ri-checkbox-circle-line', label: 'Backup completed', labelKey: 'sidebar.section.completed' };
+
+function _isCompletedChat(g) {
+    if (g.peerId) return false;
+    const id = String(g.downloadId || g.id);
+    return (state.groups || []).some((cg) => String(cg.id) === id && cg.completed === true);
+}
 
 function _classifyGroupType(g) {
     const t = String(g.type || '').toLowerCase();
@@ -1665,7 +1686,7 @@ function _buildGroupRow(g) {
     const ring = !isForeign && state.activeRings.has(id) ? 'downloading' : null;
     const cfgGroup = isForeign ? null : (state.groups || []).find((cg) => String(cg.id) === id);
     const monitorEnabled =
-        state.role === 'admin' && cfgGroup && !cfgGroup.suspended
+        state.role === 'admin' && cfgGroup && !cfgGroup.suspended && cfgGroup.completed !== true
             ? cfgGroup.enabled !== false
             : null;
     // A chat no account can read: the same access badge as the Chats list
@@ -1674,7 +1695,9 @@ function _buildGroupRow(g) {
         ? { html: accessBadgeHtml(cfgAccess, { compact: true }) }
         : cfgGroup?.suspended === true
           ? { label: i18nT('groups.status.suspended', 'Suspended'), kind: 'suspended' }
-          : null;
+          : cfgGroup?.completed === true
+            ? { label: i18nT('chat.completed.pill', 'Completed'), kind: 'completed' }
+            : null;
     // ---- Unseen badges (#148): prepended to the row's meta column.
     const unseenHtml = isForeign ? '' : SidebarUnseen.badgeHtml(id);
     const rowPill = unseenHtml
@@ -1718,7 +1741,9 @@ function _renderSectionHeader(sec, monitored, total, collapsed) {
 
 const _sidebarSectionKey = (k) => `tgdl.sidebar.section.${k}`;
 function _isSidebarSectionCollapsed(k) {
-    return localStorage.getItem(_sidebarSectionKey(k)) === '1';
+    const v = localStorage.getItem(_sidebarSectionKey(k));
+    // The completed section starts collapsed; opening it stores ''.
+    return k === _SIDEBAR_COMPLETED.key ? v === null || v === '1' : v === '1';
 }
 
 // One delegated listener pair on #groups-list, wired once. The rows keep
@@ -1904,9 +1929,14 @@ function renderGroupsList() {
     // Classify into sections
     const buckets = {};
     for (const sec of _SIDEBAR_SECTIONS) buckets[sec.key] = [];
+    const completedItems = [];
     for (const g of allGroups) {
         const cat = _classifyGroupType(g);
         g._sectionType = cat;
+        if (_isCompletedChat(g)) {
+            if (!SidebarUnseen.unseenFilterActive()) completedItems.push(g);
+            continue;
+        }
         if (hideFoldered && folderedIds.has(String(g.downloadId || g.id))) continue;
         // Unseen badges (#148): "New only" sidebar filter.
         if (SidebarUnseen.unseenFilterActive() && (g.peerId || !SidebarUnseen.showInFilter(g.downloadId || g.id))) continue;
@@ -1922,6 +1952,7 @@ function renderGroupsList() {
         items: f.chats
             .map((c) => byId.get(c))
             .filter(Boolean)
+            .filter((g) => !_isCompletedChat(g))
             // Unseen badges (#148): "New only" sidebar filter.
             .filter((g) => !SidebarUnseen.unseenFilterActive() || SidebarUnseen.showInFilter(g.downloadId || g.id)),
     }));
@@ -1941,6 +1972,7 @@ function renderGroupsList() {
         _monitorScore(a) - _monitorScore(b) || (b.totalFiles || 0) - (a.totalFiles || 0);
     for (const key of Object.keys(buckets)) buckets[key].sort(_bySidebarOrder);
     for (const cs of customSections) cs.items.sort(_bySidebarOrder);
+    completedItems.sort((a, b) => (b.totalFiles || 0) - (a.totalFiles || 0));
 
     const _isCollapsed = _isSidebarSectionCollapsed;
 
@@ -1949,6 +1981,7 @@ function renderGroupsList() {
     const sections = [
         ...customSections,
         ..._SIDEBAR_SECTIONS.map((sec) => ({ sec, items: buckets[sec.key] })),
+        { sec: _SIDEBAR_COMPLETED, items: completedItems },
     ];
     for (const { sec, items } of sections) {
         // Custom folders always show (even empty) so they can be found.
@@ -2811,7 +2844,7 @@ ${tileMenuBtn}
     <div class="tile-sub">${escapeHtml(groupLine)}${peerSubInline}</div>
 </div>
 <div class="tile-size">${escapeHtml(sizeLine)}</div>
-<div class="tile-date" title="${file.modified ? new Date(file.modified).toLocaleString() : ''}">${escapeHtml(dateLine)}</div>
+<div class="tile-date" title="${file.modified ? new Date(parseServerTime(file.modified)).toLocaleString() : ''}">${escapeHtml(dateLine)}</div>
 <div class="tile-actions">
     <button type="button" class="w-7 h-7 rounded-md hover:bg-tg-hover flex items-center justify-center text-tg-textSecondary"
             data-tile-open title="${escapeHtml(i18nT('viewer.open', 'Open'))}" aria-label="${escapeHtml(i18nT('viewer.open', 'Open'))}">
@@ -3506,7 +3539,7 @@ function groupFilesByTime(items) {
     const buckets = { today: [], yesterday: [], week: [], older: [] };
 
     items.forEach(({ file, originalIndex }) => {
-        const t = file.modified ? Date.parse(file.modified) : NaN;
+        const t = parseServerTime(file.modified);
         if (!Number.isFinite(t)) {
             buckets.older.push({ file, originalIndex });
             return;

@@ -941,7 +941,7 @@ func (a *App) handleForwardQueueReconcile(w http.ResponseWriter, r *http.Request
 		destinations = saved.Destinations
 		if len(destinations) == 0 && savedSnapshotValid {
 			for _, route := range matchingForwardRoutes(saved.Settings, topicID) {
-				destinations = append(destinations, forwardDestination{Settings: route, Status: "uncertain"})
+				destinations = append(destinations, forwardDestination{Settings: inheritCaptionSettings(route, saved.Settings), Status: "uncertain"})
 			}
 		}
 		if len(destinations) == 0 && !savedSnapshotValid {
@@ -1378,8 +1378,9 @@ func normalizedAutoForward(existing, value any) (map[string]any, error) {
 			continue
 		}
 		mode := toString(route["captionMode"])
-		if mode == "" {
+		if mode == "" || routeFollowsChatCaption(route, current) {
 			mode = "inherit"
+			delete(route, "captionBase")
 		}
 		legacyMode := mode
 		if mode == "override" || mode == "regex" {
@@ -1424,11 +1425,8 @@ func normalizedAutoForward(existing, value any) (map[string]any, error) {
 				return nil, errors.New("autoForward caption fields must be 4096 bytes or fewer")
 			}
 		}
-		if (mode == "custom" || mode == "regex") && strings.TrimSpace(toString(route["regexPattern"])) != "" {
-			pattern := toString(route["regexPattern"])
-			if _, err := regexp.Compile(pattern); err != nil {
-				return nil, fmt.Errorf("invalid caption regex: %w", err)
-			}
+		if err := validateCaptionFind(route, mode); err != nil {
+			return nil, err
 		}
 		route["destinationGroupId"] = destination
 		route["captionMode"] = mode
@@ -1511,11 +1509,8 @@ func normalizedAutoForward(existing, value any) (map[string]any, error) {
 			return nil, errors.New("autoForward caption fields must be 4096 bytes or fewer")
 		}
 	}
-	if (mode == "custom" || mode == "regex") && strings.TrimSpace(toString(out["regexPattern"])) != "" {
-		pattern := toString(out["regexPattern"])
-		if _, err := regexp.Compile(pattern); err != nil {
-			return nil, fmt.Errorf("invalid caption regex: %w", err)
-		}
+	if err := validateCaptionFind(out, mode); err != nil {
+		return nil, err
 	}
 	if _, ok := out["protect"]; ok {
 		if _, valid := out["protect"].(bool); !valid {
@@ -1523,21 +1518,6 @@ func normalizedAutoForward(existing, value any) (map[string]any, error) {
 				return nil, errors.New("autoForward protect must be on or off")
 			}
 		}
-	}
-	for i, value := range routes {
-		route, _ := value.(map[string]any)
-		if route == nil {
-			continue
-		}
-		mode := toString(route["captionMode"])
-		if mode == "inherit" {
-			mode = toString(out["captionMode"])
-		}
-		if mode == "" {
-			mode = "source_info"
-		}
-		route["captionMode"] = mode
-		routes[i] = route
 	}
 	out["captionMode"] = mode
 	if hasRoutes {
@@ -1786,6 +1766,14 @@ func hasUncertainDestination(destinations []forwardDestination) bool {
 }
 
 func (a *App) downloadForForward(ctx context.Context, job *forwardJob) error {
+	// A chat marked Backup completed is never downloaded from again (#156),
+	// also not to forward a file that was moved away.
+	if cfg, err := a.config.Load(ctx); err != nil {
+		return err
+	} else if chatCompleted(configuredGroupByID(cfg, job.groupID)) {
+		job.noAutoRetry = true
+		return errChatCompleted
+	}
 	if job.messageID <= 0 || a.monitor == nil || job.accountID == "" {
 		return errors.New("fallback download unavailable: source message ID, forward account, or live Telegram session is missing")
 	}
@@ -2314,15 +2302,42 @@ func (a *App) uploadForwardToRoute(ctx context.Context, job *forwardJob, account
 	return true
 }
 
+// captionSettingKeys are the caption settings a route takes from its chat.
+var captionSettingKeys = []string{"captionMode", "captionBase", "caption", "regexPattern", "regexReplacement", "regexLiteral"}
+
+// routeFollowsChatCaption reports whether a route uses its chat's caption
+// settings. Besides "inherit", it repairs routes that versions before 3.24.0
+// saved with a fixed caption mode although they followed the chat (the
+// dashboard has no per-route caption): a route marked as not overriding, a
+// "custom" route with no text of its own, and a route whose fixed mode is the
+// chat's mode with no text of its own. A route with its own caption text, or
+// a different mode, keeps it.
+func routeFollowsChatCaption(route, group map[string]any) bool {
+	mode := toString(route["captionMode"])
+	if mode == "inherit" {
+		return true
+	}
+	if override, ok := route["captionModeOverride"].(bool); ok && !override {
+		return true
+	}
+	for _, key := range []string{"caption", "regexPattern", "regexReplacement"} {
+		if toString(route[key]) != "" {
+			return false
+		}
+	}
+	return mode == "custom" || (group != nil && mode != "" && mode == toString(group["captionMode"]))
+}
+
 func inheritCaptionSettings(route, group map[string]any) map[string]any {
-	if _, routeSpecific := route["destinationGroupId"]; !routeSpecific || toString(route["captionMode"]) != "inherit" {
+	if _, routeSpecific := route["destinationGroupId"]; !routeSpecific || !routeFollowsChatCaption(route, group) {
 		return route
 	}
 	out := make(map[string]any, len(route)+4)
 	for key, value := range route {
 		out[key] = value
 	}
-	for _, key := range []string{"captionMode", "captionBase", "caption", "regexPattern", "regexReplacement"} {
+	for _, key := range captionSettingKeys {
+		delete(out, key)
 		if value, ok := group[key]; ok {
 			out[key] = value
 		}
@@ -2373,6 +2388,52 @@ func matchingForwardRoutes(settings map[string]any, sourceTopicID int) []map[str
 	return exact
 }
 
+// captionFindIsLiteral reports whether the caption find text is plain text
+// rather than a regular expression.
+func captionFindIsLiteral(settings map[string]any) bool {
+	literal, _ := settings["regexLiteral"].(bool)
+	return literal
+}
+
+// replaceCaptionText replaces find with replacement in a caption and leaves the
+// rest as it is. Plain find text is replaced exactly as written, everywhere it
+// appears, with no pattern syntax and no $1 expansion in the replacement;
+// otherwise find is a regular expression.
+func replaceCaptionText(text, find, replacement string, literal bool) (string, error) {
+	if literal {
+		if find == "" {
+			return text, nil
+		}
+		return strings.ReplaceAll(text, find, replacement), nil
+	}
+	pattern, err := regexp.Compile(find)
+	if err != nil {
+		return "", fmt.Errorf("invalid caption regex: %w", err)
+	}
+	return pattern.ReplaceAllString(text, replacement), nil
+}
+
+// validateCaptionFind checks the caption find-and-replace fields of an
+// autoForward object or route.
+func validateCaptionFind(settings map[string]any, mode string) error {
+	if literal, present := settings["regexLiteral"]; present {
+		if _, ok := literal.(bool); !ok {
+			return errors.New("autoForward regexLiteral must be a boolean")
+		}
+	}
+	if mode != "custom" && mode != "regex" {
+		return nil
+	}
+	pattern := toString(settings["regexPattern"])
+	if strings.TrimSpace(pattern) == "" || captionFindIsLiteral(settings) {
+		return nil
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("invalid caption regex: %w", err)
+	}
+	return nil
+}
+
 func routeCaption(settings map[string]any, job forwardJob) (string, []tg.MessageEntityClass, error) {
 	switch toString(settings["captionMode"]) {
 	case "none":
@@ -2382,24 +2443,29 @@ func routeCaption(settings map[string]any, job forwardJob) (string, []tg.Message
 	case "override":
 		return telegram.PlainForwardCaption(expandCaptionVariables(toString(settings["caption"]), job)), nil, nil
 	case "regex":
-		pattern, err := regexp.Compile(toString(settings["regexPattern"]))
+		caption, err := replaceCaptionText(job.text, toString(settings["regexPattern"]), expandCaptionVariables(toString(settings["regexReplacement"]), job), captionFindIsLiteral(settings))
 		if err != nil {
-			return "", nil, fmt.Errorf("invalid caption regex: %w", err)
+			return "", nil, err
 		}
-		return telegram.PlainForwardCaption(pattern.ReplaceAllString(job.text, expandCaptionVariables(toString(settings["regexReplacement"]), job))), nil, nil
+		return telegram.PlainForwardCaption(caption), nil, nil
 	case "custom":
 		caption := job.text
 		if toString(settings["captionBase"]) == "custom" || (toString(settings["captionBase"]) == "" && toString(settings["caption"]) != "") {
 			caption = toString(settings["caption"])
 		}
 		caption = expandCaptionVariables(caption, job)
-		patternText := strings.TrimSpace(toString(settings["regexPattern"]))
-		if patternText != "" {
-			pattern, err := regexp.Compile(patternText)
+		literal := captionFindIsLiteral(settings)
+		find := strings.TrimSpace(toString(settings["regexPattern"]))
+		if literal {
+			// Plain text is replaced exactly as typed, spaces included.
+			find = toString(settings["regexPattern"])
+		}
+		if find != "" {
+			replaced, err := replaceCaptionText(caption, find, expandCaptionVariables(toString(settings["regexReplacement"]), job), literal)
 			if err != nil {
-				return "", nil, fmt.Errorf("invalid caption regex: %w", err)
+				return "", nil, err
 			}
-			caption = pattern.ReplaceAllString(caption, expandCaptionVariables(toString(settings["regexReplacement"]), job))
+			caption = replaced
 		}
 		return telegram.PlainForwardCaption(caption), nil, nil
 	default:

@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Changed
-- Merged upstream v3.13.0–v3.22.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- Merged upstream v3.13.0–v3.25.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -45,6 +45,61 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+
+## [3.25.0] — 2026-12-23
+### Changed
+- **New look for the saved conversation.** The page now reads like a chat app, on phones and computers, in the dark and light themes:
+  - One slim bar holds the search, with the calendar inside it. *Go to the first message* and the HTML / JSON exports are in its ⋮ menu. On phones it used to take two rows of boxes.
+  - Messages by one person sit together under one name with an avatar, and every person has a clearly different colour. The time shares the last line of the text.
+  - Photos and videos fill their bubble and albums are a tidy grid. A file that was not downloaded shows its full name above its state.
+  - The date stays in view while you scroll, and a round button takes you back to the newest message.
+- **Phone header:** a chat's name has room again. Its avatar and subtitle are shown, and a running engine is a green dot instead of a label (the status bar below still spells it out).
+### Fixed
+- **Tablets: the page title or chat name was missing from the header** because the buttons took all the space. The engine buttons are under the status dot there.
+- A poll in the saved conversation shows as one instead of an empty bubble.
+- Service worker cache version `v325000`.
+
+## [3.24.1] — 2026-12-23
+### Fixed
+- **File dates in the library were off by your time zone.** The server stores download times in UTC, and the gallery, the viewer and the duplicate finder read them as local time. In Bangkok, for example, a file downloaded at 12:35 showed 05:35, and files could be listed under the wrong day in *Today* / *Yesterday*. Stored times were always correct; only the display changes.
+- **Viewer: the file name was squeezed to one letter on computers** by the buttons added next to it. It keeps a readable width now, and the buttons move to their own line when both do not fit. On phones the Download button was cut off at the edge when a chat name was shown.
+- **Queue → Forward: the toolbar ran off the page on wide screens** and hid the search field. The forward controls have their own line now. On tablets the Queue search field no longer shrinks to a few characters.
+### Changed
+- New screenshots of every page on the website and in the README, including the saved conversation, backfill options, forward routes and queue, processing history, chat folders, archive locations and the file menu.
+- Service worker cache version `v324100`.
+
+## [3.24.0] — 2026-12-22
+Thanks to **[@vibe-coder-swaroop](https://github.com/vibe-coder-swaroop)** for #157.
+### Added
+- **Plain-text find and replace in forward captions** (#157). Under **Customize caption**, a new **Plain text** checkbox below the find field replaces every occurrence of the typed text exactly as written, so `[HD]` or `(1080p)` work without knowing regular expressions. The rest of the caption stays as it is, and `$` in the replacement is kept as typed. Unchecked (the default), the find field is a regular expression as before. Routes that inherit the chat's caption inherit it too. API: `autoForward.regexLiteral` (`true`/`false`).
+### Fixed
+- **Forward routes ignored the chat's custom caption.** Saving a chat's forward settings stored each route with a fixed caption mode instead of "use the chat's caption", so a **Customize caption** text and its find and replace were not applied to forwarded posts, and later caption changes did not reach the routes. Routes now keep following the chat. Routes saved wrongly by earlier versions are repaired when they are forwarded and the next time the chat is saved. A route that still keeps its own caption mode shows a note with a **Use the chat caption** button.
+- A blank find text is skipped as before, but in plain-text mode a find text made only of spaces is now replaced as typed.
+- A chat's settings page opened by a reload or a direct link now shows in the dashboard language. Before, the whole page could stay in English.
+### Changed
+- Service worker cache version `v324000`.
+
+## [3.23.0] — 2026-12-21
+Thanks to **[@kyseong00](https://github.com/kyseong00)** for #156.
+### Added
+- **Backup completed** (#156). A new switch on each chat's settings page, under **Monitoring**, for chats you have finished backing up:
+  - Marking a chat turns monitoring off, stops its running backfills and cancels its waiting downloads (after asking first).
+  - While it is on, nothing more is downloaded from the chat: live posts, backfills, pasted links, stories and retries are all refused, and so are downloads that were already queued when their turn comes.
+  - Starting a backfill on a completed chat asks whether to turn it off first.
+  - Your files, catalog, history and Telegram membership stay as they are, so files you moved elsewhere are not downloaded again.
+  - Completed chats move from their usual sidebar section to a **Backup completed** section at the bottom, collapsed until you open it. The Chats list shows them with a *Completed* badge.
+  - The setting is saved with the chat and kept across restarts. API: `PUT /api/groups/{id}` with `{"completed": true}`; refused requests return `409` with code `CHAT_COMPLETED`.
+### Fixed
+- The sidebar's section names and file counts now follow the dashboard language. Before, they could stay in English after the page loaded.
+### Changed
+- Service worker cache version `v323000`.
+
+## [3.22.1] — 2026-12-21
+### Added
+- **`PUID` and `PGID`** for the Docker image (#153). Set them to run the app as the host user and group that should own its files, e.g. 99 and 100 (`nobody:users`) on Unraid. Unset, the app keeps running as 1000:1000. On the first start after a change, the container hands the data folder and `TGDL_DOWNLOADS_DIR` to the new owner, also with `FAST_BOOT=1`; a share that refuses ownership changes is left as it is.
+- **Unraid Community Applications** (#153): the repository now has the `ca_profile.xml` Community Applications asks for. The Unraid template uses `PUID` 99 / `PGID` 100, a 512 px icon, and lists what the app needs.
+### Changed
+- Service worker cache version `v322100`.
 ## [3.22.0] — 2026-12-19
 Thanks to **[@vibe-coder-swaroop](https://github.com/vibe-coder-swaroop)** for #150 and #151.
 ### Added

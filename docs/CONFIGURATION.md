@@ -276,7 +276,8 @@ sends. How jobs are queued, retried and recovered is described in
 | `captionMode` | `source` | Caption for every route that does not set its own: `source` (the source caption as it is), `none` (no caption) or `custom`. `source_info` (source caption plus source info) and the older `override` and `regex` are saved as `custom`. A rule saved before captions were configurable keeps the 2.x caption: the source caption and a link to the source post. |
 | `captionBase` | `source` | For `custom`: start from the source caption (`source`) or from `caption` (`custom`). |
 | `caption` | | Custom caption text, at most 4096 bytes. Variables: `{{source_caption}}`, `{{source_name}}`, `{{source_id}}`, `{{message_id}}`, `{{source_info}}`, `{{source_link}}`. |
-| `regexPattern`, `regexReplacement` | | Optional find-and-replace on a `custom` caption (Go regular expression; the replacement may use the variables). |
+| `regexPattern`, `regexReplacement` | | Optional find-and-replace on a `custom` caption (Go regular expression; the replacement may use the variables). Only the matching text changes; the rest of the caption stays as it is. |
+| `regexLiteral` | `false` | When `true`, `regexPattern` is plain text: every occurrence is replaced exactly as typed, with no pattern syntax and no `$1` expansion in the replacement. |
 | `protect` | follows `forwarding.protect` | `true`/`false` (or `on`/`off`): protected copies cannot be forwarded or saved in the destination. Unset follows the global **Forward protection** setting. A protected copy is always uploaded, so it turns `directForward` off. |
 | `directForward` | `false` | Try Telegram's native forward first. If Telegram rejects it, the local file is uploaded, or the source is downloaded and uploaded when there is no local file. |
 | `scanRoute` | `download` | What the live monitor and backfills do with a new message: `download` (download it; auto-forward runs after the download), `direct` (queue it for forwarding without downloading it) or `both` (queue the direct forward and download it too; the download does not forward it a second time). Needs `enabled`. |
@@ -290,7 +291,7 @@ Each entry of `routes` has:
 | `destinationGroupId` | `me` (Saved Messages), `storage` (the "Telegram Downloader Storage" channel), a chat ID, `@username` or `t.me` link. A route without it is dropped. |
 | `destinationTopicId` | Forum topic to post into, `0` for none. |
 | `mirrorTopics` | `true` copies the source's topics: each message goes to the destination topic with the same name as its source topic, created on the first message when the destination has none. Each pair is remembered, so renames and restarts keep using it. Messages from General go to General. Needs `sourceTopicId` `0`, `destinationTopicId` `0` and a destination group with Topics turned on. Since 3.13.0. |
-| `captionMode` | `inherit` (use the chat's caption settings) or one of the modes above, with the same `captionBase`, `caption`, `regexPattern` and `regexReplacement` keys. |
+| `captionMode` | `inherit` (use the chat's caption settings, the default) or one of the modes above, with the same `captionBase`, `caption`, `regexPattern`, `regexReplacement` and `regexLiteral` keys. A route sent with `captionModeOverride: false`, or with the chat's mode and no caption or find text of its own, is saved as `inherit`. |
 
 Any caption other than `source` normally needs an upload. With
 `directForward` or a direct scan route, the message is forwarded natively
@@ -388,7 +389,8 @@ Compose reads `.env` next to `docker-compose.yml`. Start from
 | `TGDL_PORT` | `3000` | Host port mapped to the container's port 3000. |
 | `TGDL_MEM_LIMIT` | `8g` | Container memory limit. The three memory profiles are deliberately different, not a mistake: `8g` is the default Compose file for a general host, `2g` is the Synology file (`docker-compose.synology.yml`), and the `512m` in `.env.example` is a commented example for a 1 GiB host (Raspberry Pi 4) paired with `GOMEMLIMIT=320MiB`. Whichever limit applies, keep `GOMEMLIMIT` at ~75% of it — the Compose defaults already do (`6g` / `1536MiB`). |
 | `TGDL_CPUS` | `2` | CPUs the container may use. |
-| `TZ`, `TGDL_DOWNLOADS_DIR`, `TRUST_PROXY`, `TGDL_SECURE_COOKIES`, `WATCHTOWER_URL`, `WATCHTOWER_HTTP_API_TOKEN`, `TGDL_NSFW_SIDECAR_URL`, `TGDL_NSFW_API_TOKEN` | see above | Passed to the server. |
+| `PUID`, `PGID` | empty (1000:1000) | Run the app as this user and group, so its files belong to them (Unraid: 99 and 100). On the first start after a change the container hands the data folder and `TGDL_DOWNLOADS_DIR` over to the new owner, even with `FAST_BOOT=1`. |
+| `TZ`, `PUID`, `PGID`, `TGDL_DOWNLOADS_DIR`, `TRUST_PROXY`, `TGDL_SECURE_COOKIES`, `WATCHTOWER_URL`, `WATCHTOWER_HTTP_API_TOKEN`, `TGDL_NSFW_SIDECAR_URL`, `TGDL_NSFW_API_TOKEN` | see above | Passed to the server. |
 | `WATCHTOWER_HTTP_API_PERIODIC_POLLS` | `false` | `true` lets watchtower update all containers on a schedule, not only on **Install update**. |
 | `WATCHTOWER_SCHEDULE` | `0 0 4 * * *` | When to check, as a 6-field cron (seconds first) in the container's `TZ`; default daily at 04:00. |
 
