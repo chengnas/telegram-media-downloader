@@ -62,6 +62,9 @@ func (a *App) ingestTelegramWithForward(ctx context.Context, message *tg.Message
 			a.applyTopicFolder(ctx, cfg, &item, message, accountID)
 		}
 	}
+	if err := a.prepareDownloadHistory(ctx, &item); err != nil {
+		return download.Record{}, err
+	}
 	origin := engine.Origin(ctx)
 	attemptID, err := a.startProcessingAttempt(ctx, item, origin)
 	if err != nil {

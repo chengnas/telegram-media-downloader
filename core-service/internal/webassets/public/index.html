@@ -1219,6 +1219,21 @@
                                 </label>
                                 <p class="text-xs text-tg-textSecondary mt-1" data-i18n="settings.download.skip_duplicates_help">A photo or video already in the library (reposted, or forwarded to another chat) is not added again. Links you paste are always added.</p>
                             </div>
+                            <div class="space-y-2">
+                                <div class="flex items-center justify-between p-3 bg-tg-bg/40 rounded-lg">
+                                    <span id="remember-history-label" class="text-tg-text text-sm" data-i18n="settings.history.title">Remember download receipts (local JSONL ledger)</span>
+                                    <button type="button" id="rememberHistoryToggle" class="tg-toggle" role="switch" aria-checked="false" aria-labelledby="remember-history-label" disabled></button>
+                                </div>
+                                <p class="text-xs text-tg-textSecondary" data-i18n="settings.history.help">Off by default, independent of Skip duplicates. When enabled, skip matching historical media ID + size even if the local file is gone (for example after moving it to fnOS). This does not verify that a file exists or is intact on fnOS. Enabling automatically backfills completed history without downloading files.</p>
+                                <p class="text-xs text-tg-textSecondary" data-i18n="settings.history.migration">Old migrated records without a hash cannot have one recalculated from missing files. With hash does not mean a remote file was verified. Force re-download bypasses receipts. Turning this off does not delete the ledger. Export JSONL for backup; keep the ledger when migrating.</p>
+                                <p id="download-history-status" class="text-xs text-tg-textSecondary break-all" role="status" aria-live="polite"></p>
+                                <div class="flex flex-wrap gap-2">
+                                    <button type="button" id="download-history-refresh" class="px-3 py-2 rounded-lg bg-tg-bg text-sm text-tg-text" data-i18n="settings.history.refresh" disabled>Refresh / retry</button>
+                                    <button type="button" id="download-history-backfill" class="px-3 py-2 rounded-lg bg-tg-bg text-sm text-tg-text" data-i18n="settings.history.backfill" disabled>Backfill completed history (no downloads)</button>
+                                    <button type="button" id="download-history-export" class="px-3 py-2 rounded-lg bg-tg-bg text-sm text-tg-text" data-i18n="settings.history.export" disabled>Export JSONL</button>
+                                    <button type="button" id="download-history-reload" class="px-3 py-2 rounded-lg bg-tg-bg text-sm text-tg-text" data-i18n="settings.history.reload">Reload settings / retry</button>
+                                </div>
+                            </div>
                             <div>
                                 <label for="setting-folder-layout" class="block text-tg-text text-sm mb-1" data-i18n="settings.download.layout">Folders for forum topics</label>
                                 <select id="setting-folder-layout" class="tg-input w-full text-sm">

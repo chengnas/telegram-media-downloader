@@ -47,7 +47,13 @@ type Item struct {
 	// not catalogued again. Reposts and forwards of one photo or clip
 	// otherwise each became an entry pointing at the same file.
 	SkipDuplicates bool
-	generation     int64
+	// RememberHistory enables durable local completion receipts and exact
+	// Telegram kind+ID+size history skips, even after media files are moved.
+	RememberHistory bool
+	// BypassHistory bypasses only history lookup, not archive or live-file
+	// semantics. Successful results are still remembered when enabled.
+	BypassHistory bool
+	generation    int64
 }
 
 type Record struct {
@@ -130,7 +136,7 @@ func (l *Library) enter(ctx context.Context, key string) (func(), error) {
 	}
 }
 
-func (l *Library) Ingest(ctx context.Context, item Item, client Client) (Record, error) {
+func (l *Library) Ingest(ctx context.Context, item Item, client Client) (result Record, resultErr error) {
 	item.GroupID = strings.TrimSpace(item.GroupID)
 	item.Identity.Kind = strings.ToLower(strings.TrimSpace(item.Identity.Kind))
 	item.Identity.ID = strings.TrimSpace(item.Identity.ID)
@@ -166,6 +172,24 @@ func (l *Library) Ingest(ctx context.Context, item Item, client Client) (Record,
 		return Record{}, err
 	}
 	defer release()
+	if item.RememberHistory {
+		record, found, err := l.historyMatch(ctx, item)
+		if err != nil {
+			return Record{}, err
+		}
+		if found && !item.BypassHistory {
+			return record, nil
+		}
+		// Run before releasing the identity flight, including all successful
+		// catalog reuse and hash-dedup paths. History skips are not new receipts.
+		defer func() {
+			if resultErr == nil {
+				if err := l.rememberReceipt(ctx, item, result); err != nil {
+					resultErr = fmt.Errorf("catalog succeeded but completion receipt failed: %w", err)
+				}
+			}
+		}()
+	}
 	if record, found, err := l.existing(ctx, item, `d.telegram_media_kind=? AND d.telegram_media_id=?`, item.Identity.Kind, item.Identity.ID); err != nil || found {
 		if found {
 			record.SkipReason = "telegram_media_match"

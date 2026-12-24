@@ -19,6 +19,7 @@ import (
 )
 
 func registerConfigWriteRoutes(mux *http.ServeMux, a *App) {
+	registerDownloadHistoryRoutes(mux, a)
 	mux.Handle("GET /api/config", a.requireSession(http.HandlerFunc(a.handleAPIConfigGet)))
 	mux.Handle("GET /api/config/size-limit-exemptions", a.requireAdmin(http.HandlerFunc(a.handleSizeLimitExemptions)))
 	mux.Handle("GET /api/csp", a.requireAdmin(http.HandlerFunc(a.handleCSPMetadata)))
@@ -77,7 +78,19 @@ func (a *App) handleAPIConfigSave(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if value, present := patch["download"]; present {
+		if _, ok := value.(map[string]any); !ok {
+			writeJSONError(w, 400, "download must be an object")
+			return
+		}
+	}
 	if raw, ok := patch["download"].(map[string]any); ok {
+		if value, present := raw["rememberHistory"]; present {
+			if _, ok := value.(bool); !ok {
+				writeJSONError(w, 400, "download.rememberHistory must be true or false")
+				return
+			}
+		}
 		if value, present := raw["maxSpeed"]; present && value != nil {
 			n := number(value, -1)
 			if n < 0 || n > 1<<53-1 || n != math.Trunc(n) {
@@ -186,6 +199,13 @@ func (a *App) handleAPIConfigSave(w http.ResponseWriter, r *http.Request) {
 		role = "all"
 	} else if !webBoolValue(web, "guestEnabled", true) {
 		role = "guest"
+	}
+	if rememberDownloadHistory(config) {
+		dlPatch, _ := patch["download"].(map[string]any)
+		if err := a.ensureDownloadHistory(r.Context(), dlPatch["rememberHistory"] == true); err != nil {
+			writeJSONError(w, 500, err.Error())
+			return
+		}
 	}
 	if err := a.saveAuthConfig(r.Context(), config, role); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "config write failed")

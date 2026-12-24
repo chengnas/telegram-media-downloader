@@ -129,6 +129,8 @@ type App struct {
 	loginGlobalRL        *rateLimiter
 	handler              http.Handler
 	configMu             sync.Mutex
+	downloadHistoryMu    sync.Mutex
+	downloadHistoryReady bool
 	monitorMu            sync.RWMutex // guards monitorCfg and peerID; keyed on the stored kv value
 	monitorCfg           *monitorConfig
 	monitorCfgRaw        string

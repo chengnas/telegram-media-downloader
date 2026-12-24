@@ -1,4 +1,11 @@
 import { api } from './api.js';
+import { createDownloadHistory } from './download-history.js';
+
+let _settingsReady = false;
+let _downloadHistory;
+function historyPanel() {
+    return _downloadHistory ||= createDownloadHistory({ reload: loadSettings, changed: _scheduleAutoSave });
+}
 import { showToast, escapeHtml, formatBytes, parseServerTime } from './utils.js';
 import * as Notifications from './notifications.js';
 import * as Fonts from './fonts.js';
@@ -178,6 +185,10 @@ async function refreshDiskRotatorStatus() {
 }
 
 export async function loadSettings() {
+    _settingsReady = false;
+    if (_autoSaveTimer) clearTimeout(_autoSaveTimer);
+    _autoSaveTimer = null;
+    historyPanel().setConfig(null);
     try {
         // Guest sessions can't read /api/config (admin-only). Swallow the 403
         // and continue with an empty config — the localStorage-backed Video
@@ -773,8 +784,14 @@ export async function loadSettings() {
             // independently so a non-cluster install (cluster never paired) gets
             // the empty-hint banner without errors. Idempotent.
             _initFederation(config).catch(() => {});
+            historyPanel().setConfig(dl);
+            _autoSaveSnapshot = JSON.stringify(_gatherSettingsPayload());
+            _settingsReady = true;
+            historyPanel().refresh();
         }
     } catch (e) {
+        historyPanel().setConfig(null);
+        _setAutosaveStatus('error', i18nT('settings.history.config_required', 'Settings have not loaded. Reload settings before changing or exporting receipts.'));
         console.error('Failed to load settings', e);
     }
 }
@@ -1557,6 +1574,7 @@ async function _notifyAutoSave(level, msg) {
 }
 
 async function _autoSaveFlush() {
+    if (document.body?.dataset?.page === 'settings' && !_settingsReady) return;
     if (_autoSaveInflight) {
         // Re-arm — the in-flight POST will re-trigger via finally() but
         // we may have newer edits that landed between the previous flush
@@ -1603,6 +1621,7 @@ async function _autoSaveFlush() {
     try {
         await api.post('/api/config', payload);
         _autoSaveSnapshot = json;
+        if (payload.download && _settingsReady) historyPanel().refresh();
         const ts = new Date();
         const hh = String(ts.getHours()).padStart(2, '0');
         const mm = String(ts.getMinutes()).padStart(2, '0');
@@ -1634,6 +1653,7 @@ async function _autoSaveFlush() {
 }
 
 function _scheduleAutoSave() {
+    if (document.body?.dataset?.page === 'settings' && !_settingsReady) return;
     if (_autoSaveTimer) clearTimeout(_autoSaveTimer);
     _setAutosaveStatus('dirty', i18nT('settings.autosave.dirty', 'Editing…'));
     _autoSaveTimer = setTimeout(_autoSaveFlush, AUTOSAVE_DEBOUNCE_MS);
@@ -1772,6 +1792,7 @@ function _gatherSettingsPayload() {
             skipDuplicates:
                 document.getElementById('setting-skip-duplicates')?.classList.contains('active') ===
                 true,
+            rememberHistory: document.getElementById('rememberHistoryToggle')?.classList.contains('active') === true,
             folderLayout: get('setting-folder-layout') || 'chat_type',
             preventSleep: get('setting-prevent-sleep') || 'off',
             schedule: readSchedule(),
@@ -1875,6 +1896,10 @@ export function setupAutoSave() {
 }
 
 export async function saveSettings() {
+    if (!_settingsReady) {
+        showToast(i18nT('settings.history.config_required', 'Settings have not loaded. Reload settings before changing or exporting receipts.'), 'error');
+        return;
+    }
     const get = (id) => document.getElementById(id)?.value;
 
     const dmActive =
@@ -1901,6 +1926,7 @@ export async function saveSettings() {
             skipDuplicates:
                 document.getElementById('setting-skip-duplicates')?.classList.contains('active') ===
                 true,
+            rememberHistory: document.getElementById('rememberHistoryToggle')?.classList.contains('active') === true,
             folderLayout: get('setting-folder-layout') || 'chat_type',
             preventSleep: get('setting-prevent-sleep') || 'off',
             schedule: readSchedule(),
@@ -1934,6 +1960,7 @@ export async function saveSettings() {
 
     try {
         await api.post('/api/config', data);
+        historyPanel().refresh();
         showToast(i18nT('toast.settings_saved', 'Settings saved!'), 'success');
     } catch (e) {
         showToast(

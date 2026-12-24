@@ -1828,6 +1828,9 @@ func (a *App) downloadForForward(ctx context.Context, job *forwardJob) error {
 	if cfg, cfgErr := a.config.Load(ctx); cfgErr == nil {
 		a.applyTopicFolder(ctx, cfg, &item, message, job.accountID)
 	}
+	if err := a.prepareDownloadHistory(ctx, &item); err != nil {
+		return err
+	}
 	record, err := a.library.Ingest(ctx, item, forwardMessageClient{controller: a.monitor, accountID: job.accountID, message: message, identity: attachment.Identity})
 	if err != nil {
 		return fmt.Errorf("fallback download failed: %w", err)
