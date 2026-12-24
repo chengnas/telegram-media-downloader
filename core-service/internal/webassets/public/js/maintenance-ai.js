@@ -1068,7 +1068,7 @@ async function _applyPreset(name) {
         const r = await api.post('/api/config', body);
         if (!r.success) throw new Error(r.error || 'save failed');
         showToast(
-            i18nT('maintenance.ai.preset_applied', `Preset "${name}" applied — re-clustering…`),
+            i18nTf('maintenance.ai.preset_applied', { name }, `Preset "${name}" applied — re-clustering…`),
             'success',
         );
         await _recluster();

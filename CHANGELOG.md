@@ -3,6 +3,8 @@
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Missing translations.** Added 48 locale keys (all four languages) that the dashboard referenced but no locale file defined — chat-details "Save now" and its auto-save hint, forward-queue confirm/resend dialogs, face-clustering presets, and seekbar coverage/settings labels — which previously fell back to English in every language.
 ### Changed
 - Merged upstream v3.13.0–v3.25.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
