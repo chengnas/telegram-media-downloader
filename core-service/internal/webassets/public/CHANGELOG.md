@@ -4,6 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Fixed
+- **Missing Thai/Indonesian download-history translations.** Added the 13 `settings.history.*` locale keys to Thai and Indonesian (download receipts / JSONL ledger settings), which previously existed only in English and Simplified Chinese and fell back to English.
 - **Missing translations.** Added 48 locale keys (all four languages) that the dashboard referenced but no locale file defined — chat-details "Save now" and its auto-save hint, forward-queue confirm/resend dialogs, face-clustering presets, and seekbar coverage/settings labels — which previously fell back to English in every language.
 ### Changed
 - Merged upstream v3.13.0–v3.25.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
