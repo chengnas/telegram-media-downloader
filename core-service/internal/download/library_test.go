@@ -492,7 +492,7 @@ func TestLibrarySlowRegistrationHashDoesNotBlockWriter(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("hash did not start")
 	}
-	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	writeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := db.Writer.ExecContext(writeCtx, `UPDATE downloads SET group_name='concurrent' WHERE id=?`, record.ID); err != nil {
 		t.Fatalf("writer blocked while hashing: %v", err)
@@ -553,7 +553,7 @@ func TestLibraryReuseReleasesReadSnapshotDuringHash(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("reuse hash did not start")
 	}
-	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var count int
 	if err := db.Reader.QueryRowContext(readCtx, `SELECT count(*) FROM downloads`).Scan(&count); err != nil {

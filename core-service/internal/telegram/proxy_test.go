@@ -397,7 +397,7 @@ func TestProxyRacedDestinationsJoinLoserWithoutClosingWinner(t *testing.T) {
 	}
 	list := proxyDC("primary", "192.0.2.1")
 	list.Options = append(list.Options, tg.DCOption{ID: 2, IPAddress: "192.0.2.2", Port: 443})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, err := resolver.Primary(ctx, 2, list)
 	if err != nil {

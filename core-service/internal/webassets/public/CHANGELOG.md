@@ -4,6 +4,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Fixed
+- **CI race-test timeouts.** The Go CI job now runs `go test -race -timeout 25m -p 2 ./...` (job limit raised to 45 minutes) instead of the default 10-minute per-package timeout, and four tests that allowed only 2 seconds for store opening / concurrent database access under the race detector now allow 30 seconds.
 - **Missing Thai/Indonesian download-history translations.** Added the 13 `settings.history.*` locale keys to Thai and Indonesian (download receipts / JSONL ledger settings), which previously existed only in English and Simplified Chinese and fell back to English.
 - **Missing translations.** Added 48 locale keys (all four languages) that the dashboard referenced but no locale file defined — chat-details "Save now" and its auto-save hint, forward-queue confirm/resend dialogs, face-clustering presets, and seekbar coverage/settings labels — which previously fell back to English in every language.
 ### Changed
