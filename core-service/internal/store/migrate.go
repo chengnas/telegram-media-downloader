@@ -42,7 +42,7 @@ func Open(ctx context.Context, dataDir string) (*DB, error) {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 	dbPath := filepath.Join(dataDir, "db.sqlite")
-	writer, err := sql.Open("sqlite", sqliteDSN(dbPath))
+	writer, err := sql.Open("sqlite", sqliteDSN(dbPath, true))
 	if err != nil {
 		return nil, fmt.Errorf("open writer: %w", err)
 	}
@@ -56,7 +56,7 @@ func Open(ctx context.Context, dataDir string) (*DB, error) {
 		writer.Close()
 		return nil, err
 	}
-	reader, err := sql.Open("sqlite", sqliteDSN(dbPath))
+	reader, err := sql.Open("sqlite", sqliteDSN(dbPath, false))
 	if err != nil {
 		writer.Close()
 		return nil, fmt.Errorf("open reader: %w", err)
@@ -74,8 +74,22 @@ func Open(ctx context.Context, dataDir string) (*DB, error) {
 // PRAGMAs belong to each connection, including new pool entries and replacement
 // connections after cancellation. Configuring just the first connection leaves
 // subsequent readers/writers without the intended busy timeout or constraints.
-func sqliteDSN(path string) string {
+func sqliteDSN(path string, writer bool) string {
 	q := url.Values{}
+	if writer {
+		// Every transaction on the writer pool is a write transaction, and
+		// most read before they write. With the default deferred BEGIN the
+		// read takes a snapshot first; if another connection commits in
+		// between (ambient sweepers, backup, a second handle on the file),
+		// upgrading to a write fails immediately with SQLITE_BUSY /
+		// BUSY_SNAPSHOT and busy_timeout never applies. BEGIN IMMEDIATE
+		// takes the reserved lock up front, so contention waits on
+		// busy_timeout instead. The pool has a single connection, so this
+		// does not serialize anything that was not already serialized;
+		// WAL readers are unaffected. The reader pool keeps deferred
+		// transactions for its read-only snapshots.
+		q.Set("_txlock", "immediate")
+	}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
@@ -261,6 +275,16 @@ func migrateAuxTables(ctx context.Context, db *sql.DB) error {
 		created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
 		return fmt.Errorf("create processing history: %w", err)
+	}
+	// When the file was saved: completed_at also waits for the forward.
+	var downloadedColumn int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tgdl_processing_attempts') WHERE name='downloaded_at'`).Scan(&downloadedColumn); err != nil {
+		return err
+	}
+	if downloadedColumn == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE tgdl_processing_attempts ADD COLUMN downloaded_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add processing history download time: %w", err)
+		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_tgdl_processing_attempts_group_id ON tgdl_processing_attempts(group_id,id DESC)`); err != nil {
 		return err
@@ -637,6 +661,31 @@ func migrateMessageArchive(ctx context.Context, db *sql.DB) error {
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("unseen badge schema: %w", err)
+		}
+	}
+	// Transcripts: what is said in a video or a voice message, one row per
+	// file. segments is [{s,e,t}] in milliseconds; text is all of it, for the
+	// same trigram search the messages have.
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS tgdl_transcripts (
+			download_id INTEGER PRIMARY KEY NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+			status TEXT NOT NULL, date INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT '', segments TEXT NOT NULL DEFAULT '[]',
+			language TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_transcripts_status ON tgdl_transcripts(status, updated_at)`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS tgdl_transcripts_fts USING fts5(text, content='tgdl_transcripts', content_rowid='download_id', tokenize='trigram')`,
+		`CREATE TRIGGER IF NOT EXISTS tgdl_transcripts_ai AFTER INSERT ON tgdl_transcripts BEGIN
+			INSERT INTO tgdl_transcripts_fts(rowid, text) VALUES (new.download_id, new.text);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS tgdl_transcripts_ad AFTER DELETE ON tgdl_transcripts BEGIN
+			INSERT INTO tgdl_transcripts_fts(tgdl_transcripts_fts, rowid, text) VALUES ('delete', old.download_id, old.text);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS tgdl_transcripts_au AFTER UPDATE OF text ON tgdl_transcripts BEGIN
+			INSERT INTO tgdl_transcripts_fts(tgdl_transcripts_fts, rowid, text) VALUES ('delete', old.download_id, old.text);
+			INSERT INTO tgdl_transcripts_fts(rowid, text) VALUES (new.download_id, new.text);
+		END`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("transcript schema: %w", err)
 		}
 	}
 	return nil

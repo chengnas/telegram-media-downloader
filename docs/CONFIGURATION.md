@@ -115,6 +115,11 @@ not only its media. It is off by default.
   quotes (loaded even when it is far away) and open downloaded media in
   the viewer. *Show in conversation* in the media viewer opens the message
   a file came from.
+- **Searching every chat:** *Search messages* in **Search or jump to…**
+  (Ctrl+K) or `#/search` looks through the saved messages of all chats at
+  once, newest first, with filters for chat and date. Words match in any
+  order, in the text or the sender's name; `"quotes"` match a phrase
+  exactly. The search inside a conversation follows the same rules.
 - **Export:** HTML (one readable page) or JSON, oldest message first.
 - **Access:** admin only. Guests cannot read the archive.
 - **Removing it:** turning the switch off stops saving; messages already
@@ -214,6 +219,115 @@ on iPhone) for **Mark as seen**. The sidebar header has **New only** and
 **Mark all as seen**. This is kept by the server, so it survives restarts and is the same in every
 browser. It never changes what is read in Telegram. After an upgrade,
 everything already in the library counts as seen.
+
+### Telegram alerts
+
+**Settings → Telegram alerts** sends a Telegram message when something needs
+you, even while no dashboard is open. The messages come from a bot of your
+own: an account's messages to itself never ring, and an account that was
+signed out cannot send any.
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`
+   and follow its questions. It answers with a token.
+2. Press **Connect Telegram**, paste the token, then open the bot with the
+   button and press **Start**. The link works once, for 15 minutes, and only
+   the chat that opens it receives alerts.
+
+Use a bot made for this. A bot whose messages another program reads cannot
+be connected.
+
+| Alert | Sent when |
+|---|---|
+| Disk | Free space on the downloads disk falls below **Warn below** (default 5 GB, `0` turns this warning off), or downloads pause because the disk is full. |
+| Account | A Telegram account was signed out, which stops monitoring for every account until you remove it and add it again. Checked at every start and every 15 minutes while monitoring runs. |
+| Monitoring | Monitoring is switched on but has been down for more than 10 minutes. Not sent when an account alert already explains it. |
+| Backup | Files were given up after all retries, grouped by destination, at most every 6 hours for each. |
+| Daily summary | At **Summary time**, in the time zone of the browser that set it. Skipped when the server was off for the two hours after it. |
+
+Every problem is reported once when it starts. Disk problems are reported
+once more when they are over, and so are account and monitoring problems
+when monitoring runs again. Messages that cannot be
+delivered are tried again for 24 hours. The token is stored encrypted.
+Chat names, account names and error texts are part of the messages and pass
+through Telegram's servers, like any bot message.
+
+### Speech to text
+
+**Settings → Speech to text** turns what is said in videos and voice
+messages into text you can read beside the player and find with **Search
+messages**. `ffmpeg` must be installed where the dashboard runs; the Docker
+image has it.
+
+**Turn on** starts the built-in engine. It runs on the processor of the
+server, needs no graphics card and no other program, and no sound leaves the
+machine. The first time it downloads its models into `data/speech`:
+
+| What is spoken | Download | Models |
+|---|---|---|
+| Every language | 247 MB | the one below, and [Whisper](https://github.com/openai/whisper) small for the other languages |
+| Thai and English | 57 MB | [Paxa PoopeyASR](https://huggingface.co/paxalabs/paxa-poopeyasr-50m) by Paxa Labs (CC BY-SA 4.0) |
+
+With **Every language** each recording goes to the model that knows its
+language. Thai is written in spoken form: numbers as words, no punctuation.
+How good the text is depends on the language. On short read sentences this
+version got this many of 100 letters wrong: Spanish 1, Russian 1, English 2,
+Indonesian 2, Korean 4, Arabic 7, Thai 7, Vietnamese 9, Chinese 14, Japanese
+17, Hindi 24 (seven sentences each, Thai twenty). Expect more on noisy
+recordings. Lao and Burmese do not work.
+
+The engine uses at most half of the processor's cores and up to about 800
+MB of memory, only while there is work and less with Thai and English alone. An hour of Thai takes a current
+desktop processor one or two minutes and an hour in another language ten to
+twenty; a small NAS can need as long as the recording. The 32-bit builds work
+but are much slower.
+
+**Choose the engine** offers the two packs, and engines elsewhere that have
+the OpenAI transcription API (`POST /v1/audio/transcriptions`):
+
+| Engine | Address | Model |
+|---|---|---|
+| Your own [Speaches](https://github.com/speaches-ai/speaches) | `http://speaches:8000` | `Systran/faster-whisper-large-v3`, or any Whisper model in CTranslate2 format |
+| OpenAI | `https://api.openai.com/v1` | `gpt-transcribe` |
+| Groq | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` |
+
+With your own server the sound stays with you. A cloud service receives the
+sound of every file that is sent and may charge for it.
+
+To run Speaches beside the dashboard, add it to your Compose file:
+
+```yaml
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    restart: unless-stopped
+    volumes:
+      - speaches-models:/home/ubuntu/.cache/huggingface/hub
+```
+
+Add `speaches-models:` under `volumes:`, start it, and download a model once:
+
+```bash
+docker compose exec telegram-downloader \
+  wget -qO- --post-data='' http://speaches:8000/v1/models/Systran/faster-whisper-large-v3
+```
+
+Large models are slow without a graphics card: expect a processor to need
+about as long as the recording, or longer.
+
+- **Language of the speech**: the built-in engine finds it out. Choose it for
+  other engines when almost everything is in one language, or when the
+  guesses are wrong.
+- **Make text for new files as they arrive** starts with files that come
+  after you switch it on. **Make text for them** does the files already
+  here; **Stop** ends that at any time.
+- **Skip files longer than** (default 120 minutes, `0` = no limit) applies
+  to both. In the viewer, **Text → Make text from speech** does any file.
+- One file is worked on at a time. When the engine is down or busy the work
+  waits, up to 30 minutes between tries.
+- Some engines give no times. The text then comes in pieces of up to 20
+  seconds, and a tap jumps to the start of the piece.
+- **Turn off** deletes the downloaded models, **Disconnect** the address and
+  the key of another engine. Texts stay; delete one in
+  the viewer. Deleting a file deletes its text.
 
 ### Recovering failed downloads
 
@@ -319,6 +433,7 @@ ignored.
 | `TGDL_SECURE_COOKIES` | `0` | Set to `1` when the dashboard is served over HTTPS. |
 | `TGDL_RESTART_ON_EXIT` | detected | `1` when a supervisor starts the server again after it exits with code 75 (needed for *Restart now and restore* after a whole-app restore); `0` turns the button off. Docker/Podman, systemd and PM2 are detected. |
 | `TRUST_PROXY` | by deployment | Which proxies may set `X-Forwarded-*`: a hop count (`1`), a comma list of IPs, CIDRs or `loopback`, `linklocal`, `uniquelocal`, or empty to trust none. Default depends on how the server is deployed: native / launchers with the variable unset trust `loopback` only; `docker-compose.yml` and `docker-compose.synology.yml` set `1` (one reverse-proxy hop); the Unraid template leaves it empty (no proxy trusted — set to `1` behind SWAG, NPM or Traefik). |
+| `TGDL_BOT_API_URL` | `https://api.telegram.org` | Bot API server used by [Telegram alerts](#telegram-alerts), e.g. a self-hosted one where Telegram's address is blocked. |
 | `TGDL_CSP` | on | `off` disables the Content-Security-Policy header (emergency use only). |
 | `COMPRESSION_LEVEL` | `6` | gzip/deflate response compression level, 0–9. |
 | `TGDL_METRICS_TOKEN` | unset | When set, `GET /metrics` requires `?token=<value>`. When unset, `/metrics` answers only direct loopback requests (a proxied request is never local); scrape from another host with a token. |

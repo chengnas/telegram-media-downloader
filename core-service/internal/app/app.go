@@ -225,6 +225,8 @@ type App struct {
 	dialogPhotos        dialogPhotoCache
 	nsfw                *nsfwRuntime
 	faces               *facesService
+	alerts              *alertService
+	speech              *speechService
 }
 
 var wsUpgrader = websocket.Upgrader{
@@ -289,6 +291,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	a.httpOptions, a.proxyPolicy, a.apiRL = cfg.HTTP, proxy, newRateLimiter(10000, time.Minute)
 	a.seekbar = newSeekbarState()
 	a.faces = newFacesService(a)
+	a.alerts = newAlertService(a)
+	a.speech = newSpeechService(a)
 	a.downloadsDir = cfg.DownloadsDir
 	if a.downloadsDir == "" {
 		a.downloadsDir = filepath.Join(cfg.DataDir, "downloads")
@@ -392,6 +396,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	registerImportRoutes(mux, a)
 	registerRelinkRoutes(mux, a)
 	registerShareRoutes(mux, a)
+	registerAlertRoutes(mux, a)
+	registerSpeechRoutes(mux, a)
 	registerReadRoutes(mux, read, a.requireSession)
 	mux.HandleFunc("GET /ws", a.handleWebSocket)
 	mux.Handle("/", newStaticHandler(cfg.Static))
@@ -442,6 +448,12 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 				fmt.Fprintf(a.output, "Monitor auto-start failed: %v\n", err)
 			}
 		}()
+	}
+	if err := a.alerts.load(ctx); err != nil && a.output != nil {
+		fmt.Fprintf(a.output, "Alerts: %v\n", err)
+	}
+	if err := a.speech.load(ctx); err != nil && a.output != nil {
+		fmt.Fprintf(a.output, "Speech to text: %v\n", err)
 	}
 	a.startAmbient()
 	a.resumeSeekbarBuild()

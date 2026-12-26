@@ -205,6 +205,12 @@ export async function loadSettings() {
             import('./dashboard-prefs.js')
                 .then((m) => m.renderDashboardSettings())
                 .catch((e) => console.warn('[settings] dashboard prefs', e));
+            import('./telegram-alerts.js')
+                .then((m) => m.init())
+                .catch((e) => console.warn('[settings] telegram alerts', e));
+            import('./speech-settings.js')
+                .then((m) => m.init())
+                .catch((e) => console.warn('[settings] speech to text', e));
         }
 
         // Defensive: ensure the font picker is populated every time the

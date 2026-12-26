@@ -4,11 +4,13 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 ### Fixed
+- **SQLite write transactions no longer fail with `database is locked` when another connection commits mid-transaction.** Writer-pool transactions now begin with `BEGIN IMMEDIATE` (`_txlock=immediate`), taking the reserved lock up front so contention waits on `busy_timeout`; previously a read-then-write transaction (archiving a file, marking chats seen, resyncing dialogs) could fail instantly with SQLITE_BUSY/BUSY_SNAPSHOT when an ambient sweeper or backup committed between its SELECT and UPDATE. Reader-pool snapshots are unchanged.
 - **CI race-test timeouts.** The Go CI job now runs `go test -race -timeout 25m -p 2 ./...` (job limit raised to 45 minutes) instead of the default 10-minute per-package timeout, and four tests that allowed only 2 seconds for store opening / concurrent database access under the race detector now allow 30 seconds.
 - **Missing Thai/Indonesian download-history translations.** Added the 13 `settings.history.*` locale keys to Thai and Indonesian (download receipts / JSONL ledger settings), which previously existed only in English and Simplified Chinese and fell back to English.
 - **Missing translations.** Added 48 locale keys (all four languages) that the dashboard referenced but no locale file defined — chat-details "Save now" and its auto-save hint, forward-queue confirm/resend dialogs, face-clustering presets, and seekbar coverage/settings labels — which previously fell back to English in every language.
 ### Changed
-- Merged upstream v3.13.0–v3.25.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
+- **Thai word list kept as plain text in this fork.** `internal/speech/words_th.txt.gz` is stored uncompressed as `words_th.txt` (same PyThaiNLP CC0 entries) so text-only snapshot pushes can publish it; the embedded list and word segmentation are unchanged.
+- Merged upstream v3.13.0–v3.29.0 into this branch (forum-topic mirroring, channel-comments downloads, download scheduling and per-file priorities, Queue filtering, dashboard preferences, conversation media navigation, Windows tray/autostart, backfill auto-retries, Telegram alerts, cross-chat message search, speech to text). The local remaining-space, disk-rotation, update-backup protection and translation work is kept on top.
 ### Added
 - **Remaining space in the bottom status bar.** The footer now shows the remaining space next to the engine state, refreshed from `GET /api/space` and from the `stats_update` push. With a disk cap it reports `min(cap - used, free disk space)` and tells the two limits apart; without a cap it reports the free space on the download volume. The same value is shown next to the disk-rotator status in Settings.
 - **Daily SQLite snapshots.** A snapshot is taken at most once a day (`backup.dailySnapshot`, enabled by default, 7 kept), verified with `PRAGMA quick_check`, and pruned to the retention count. Status is visible at `GET /api/maintenance/db/snapshot/status`.
@@ -49,6 +51,57 @@ All notable changes to this project are documented here. The format is based on 
 - Downloads no longer hold `mediaMu.RLock` for the whole transfer, only around the purge gate.
 - The sidebar group lookup is O(1) via a prebuilt map; the dialogs list is paged with a sentinel instead of rendering every row at once.
 - Language packs load in parallel and are cached per language.
+
+## [3.29.0] — 2026-12-26
+### Added
+- **A built-in engine for speech to text.** One press on **Turn on** under **Settings → Speech to text**, and nothing else to install: no server, no graphics card, no account. The sound never leaves your machine.
+  - Thai and English use [Paxa PoopeyASR](https://huggingface.co/paxalabs/paxa-poopeyasr-50m) by Paxa Labs, a 57 MB download. On our test sentences it got about 7 of 100 Thai letters wrong, and it reads an hour in one or two minutes on a desktop processor.
+  - Every other language uses Whisper small by OpenAI (another 190 MB). The language is found out for each recording. Choose **Thai and English** if you want only the small download.
+  - The models are downloaded once, continue after an interruption and are checked before use. They take memory (up to about 800 MB) only while there is work, and at most half of the processor's cores.
+  - Lines end at pauses and between words, also in Thai.
+- `PUT /api/speech/local`.
+### Changed
+- The card for speech to text offers the built-in engine first; your own server, OpenAI and Groq are under **Choose the engine**. An engine that is connected stays connected.
+- Service worker cache version `v329000`.
+
+## [3.28.0] — 2026-12-26
+### Added
+- **Speech to text.** Read and search what is said in videos and voice messages. Connect an engine under **Settings → Speech to text**: any server with the OpenAI transcription API, your own (such as Speaches) or a cloud service (OpenAI, Groq and others). It is tried before it is saved. Nothing is sent anywhere until you connect one.
+  - New files can get their text as they arrive; **Make text for them** does the files already in the library, with progress and a **Stop** button. The work goes on after a restart. Identical files are sent once, and files over a length you choose are skipped.
+  - In the viewer, **Text** opens the spoken words beside the player. The line being spoken is marked and a tap on a line jumps to it. Copy the text, or download it as subtitles (.srt). Guests can read finished texts.
+  - **Search messages** also finds spoken words, in the same list. A result opens the file at that second.
+  - Long recordings are cut in quiet moments. Loud stretches an engine skipped are asked again, and models that give no times get short pieces, which also keeps them from dropping words in fast or Thai speech.
+  - An engine that is down or busy is tried again later and no file is lost; a file it refuses is marked and can be tried again. The API key is stored encrypted and is never sent to another server.
+- `GET`/`PUT`/`DELETE /api/speech`, `PUT /api/speech/engine`, `POST /api/speech/existing` and `GET`/`POST`/`DELETE /api/downloads/{id}/transcript`. Results of `GET /api/messages/search` have `speech` and `at` for spoken words.
+### Changed
+- Service worker cache version `v328000`.
+### Fixed
+- In the light theme the viewer showed dark text and icons on its black background.
+- On narrow phones the last button of the viewer could be cut off.
+
+## [3.27.0] — 2026-12-26
+### Added
+- **Search messages across every chat.** One page finds text and sender names in all saved messages, newest first, with the words highlighted. Filter by chat (each shows how many messages match) and by date. A result opens its conversation at that message, and Back returns to the same place in the results. Open it from **Search or jump to…** (Ctrl+K): type anything and choose *Search messages*, or from the ⋮ menu of a conversation. It covers chats with *Save all messages* on; admin only.
+- `GET /api/messages/search`.
+### Changed
+- Searching inside one conversation also matches words in any order. Put a phrase in "quotes" to match it exactly.
+- Service worker cache version `v327000`.
+### Fixed
+- Five buttons and labels showed an empty space instead of their icon (backfill target, share-link cleanup, thumbnail errors, seek-bar activity and the mini player's expand button).
+
+## [3.26.0] — 2026-12-26
+### Added
+- **Telegram alerts.** Get a message in Telegram when something needs you, even with the dashboard closed. Set it up under **Settings → Telegram alerts**: make a bot with @BotFather, paste its token and press Start. It tells you about:
+  - a disk that is almost full (you choose the limit) and downloads that are paused because the disk is full;
+  - a Telegram account that was signed out;
+  - monitoring that has been down for more than 10 minutes;
+  - files that could not be backed up, grouped by destination;
+  - a daily summary: new files and size, the busiest chats, failures, the queue and free disk space, at the time you choose in your own time zone.
+- Each problem is reported once when it starts. Disk, account and monitoring problems are reported once more when they are over. Messages that cannot be delivered are kept for 24 hours, also across a restart. Every kind can be switched off, and messages come in English, Thai, Indonesian or Simplified Chinese.
+- The bot token is stored encrypted and never sent back to the browser. Only the person who opens the one-time link becomes the receiver. Alerts use the SOCKS proxy from **Settings → Proxy** when one is set.
+- `TGDL_BOT_API_URL`: address of a self-hosted Bot API server, for networks where `api.telegram.org` is blocked.
+### Changed
+- Service worker cache version `v326000`.
 
 ## [3.25.0] — 2026-12-23
 ### Changed

@@ -3,12 +3,15 @@ package store
 import (
 	"context"
 	"database/sql"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/botnick/telegram-media-downloader/core-service/internal/sqliteuri"
 )
 
 func TestRunMigrationsIsIdempotentAndPreservesSeedSchema(t *testing.T) {
@@ -213,6 +216,55 @@ func TestEveryPooledConnectionHasRequiredSettings(t *testing.T) {
 			}
 			conn.Close()
 		}
+	}
+}
+
+// TestWriterTransactionHoldsWriteLockFromBegin guards the _txlock=immediate
+// writer DSN: a read-then-write transaction must hold the reserved lock from
+// BEGIN, so a commit from another connection cannot land between its SELECT
+// and UPDATE and fail the upgrade with SQLITE_BUSY/BUSY_SNAPSHOT (the race
+// mode failures in archiveOne, markSeen and resync).
+func TestWriterTransactionHoldsWriteLockFromBegin(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Writer.ExecContext(ctx, `INSERT INTO kv(key,value,updated_at) VALUES('probe','0',0)`); err != nil {
+		t.Fatal(err)
+	}
+	// A second handle on the same file, like an ambient sweeper or a backup
+	// connection, with a short busy timeout so the test stays fast.
+	other, err := sql.Open("sqlite", sqliteuri.File(filepath.Join(dir, "db.sqlite"),
+		url.Values{"_pragma": {"busy_timeout(100)"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var value string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM kv WHERE key='probe'`).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.ExecContext(ctx, `UPDATE kv SET value='other' WHERE key='probe'`); err == nil {
+		t.Fatal("another connection committed inside a writer read-then-write transaction; BEGIN is not IMMEDIATE")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE kv SET value='writer' WHERE key='probe'`); err != nil {
+		t.Fatalf("writer upgrade after SELECT: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.ExecContext(ctx, `UPDATE kv SET value='other' WHERE key='probe'`); err != nil {
+		t.Fatalf("other connection still blocked after commit: %v", err)
 	}
 }
 

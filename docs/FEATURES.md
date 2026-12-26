@@ -129,7 +129,9 @@ This page lists what the current 3.x release (3.11) does. Detailed guides:
 - **Message archive** (per chat, off by default): saves the text of every
   message with senders, replies, forwards, topics and service messages,
   keeps messages deleted on Telegram, and shows them as a conversation you
-  can read offline, search and export to HTML or JSON.
+  can read offline, search and export to HTML or JSON. One search looks
+  through the saved messages of every chat and the spoken words of their
+  videos and voice messages.
 - **Comments** of a channel: *Comments…* on the channel's page adds its
   discussion group, where Telegram keeps every comment, as a chat (joining
   it when needed). Live monitoring and backfills then download the files
@@ -158,12 +160,19 @@ This page lists what the current 3.x release (3.11) does. Detailed guides:
   login.
 - Installable **PWA**, dark and light theme, **English, Thai, Indonesian
   and Simplified Chinese**.
+- **[Telegram alerts](CONFIGURATION.md#telegram-alerts)**: a message from your
+  own bot when the disk is almost full, an account was signed out, monitoring
+  is down or files could not be backed up, and a daily summary.
 - Ctrl+K palette to jump to any page, setting or chat.
 
 ## AI (optional)
 
 Details and setup: [AI: faces, NSFW and previews](AI.md).
 
+- **[Speech to text](CONFIGURATION.md#speech-to-text)**: text of videos and
+  voice messages beside the player, in the search and as subtitles. The
+  built-in engine needs no graphics card and sends no sound anywhere; your
+  own server or a cloud service with the OpenAI transcription API works too.
 - **Seekbar previews** built in the server, automatically after each video
   download (on by default) and from Maintenance → Seekbar.
 - **NSFW scanning and review** through the `tgdl-nsfw` container
